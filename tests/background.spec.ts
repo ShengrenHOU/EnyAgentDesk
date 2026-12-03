@@ -2,7 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { expect, it, vi } from 'vitest'
-import { stopSubagents, untilQuiet } from '../src/executor/background.ts'
+import { hasLiveSubagents, stopBackground, stopSubagents, untilQuiet } from '../src/executor/background.ts'
 import { DshExecutor, type ExecutorHost } from '../src/executor/dsh.ts'
 import type { Ticket } from '../src/core/index.ts'
 import { jobRegistry } from './fixtures/host.ts'
@@ -17,6 +17,18 @@ function setup(waitForChildren: (agent: Agent) => Promise<boolean>, drainChildre
   const ctx = { get: (name: string) => services[name], agents: { get: () => agent } } as unknown as Context
   return { ctx, agent, jobs, subagents }
 }
+
+it('joins native tree work and interrupts the active descendant without closing admission', async () => {
+  const { ctx, agent } = setup(async () => false)
+  const tree = { waitForTreeWork: vi.fn(async () => false), capacityOf: () => ({ running: 1 }), listDescendants: async () => [{ kind: 'child', id: 'active', activity: 'running' }, { kind: 'child', id: 'old', activity: 'inactive' }], interrupt: vi.fn() }
+  const host = { get: (name: string) => name === 'subagents' ? tree : ctx.get(name), agents: { get: () => undefined } } as unknown as Context
+  expect(await hasLiveSubagents(host, agent)).toBe(true)
+  await untilQuiet(host, agent, new AbortController().signal)
+  expect(tree.waitForTreeWork).toHaveBeenCalledWith(agent)
+  await stopSubagents(host, agent)
+  expect(tree.interrupt).toHaveBeenCalledTimes(1)
+  expect(tree.interrupt).toHaveBeenCalledWith('active', { kind: 'ancestor', agent })
+})
 
 it('is not quiet when an end during the subagent check woke the worker, whose own idle looks again', async () => {
   const { ctx, agent, jobs } = setup(async () => {
@@ -89,4 +101,23 @@ it('preserves an idle DSH session for a future return but refuses a child still 
   expect(agent.cancel).not.toHaveBeenCalled()
   const busy = setup(() => new Promise(() => {}))
   await expect(make(busy.ctx).releaseTicket('t1')).rejects.toThrow('subagents must settle')
+})
+
+it('interrupts active subagents before killing jobs owned by both the worker and its descendants', async () => {
+  const { agent, jobs } = setup(async () => false)
+  let killedBeforeInterrupt = -1
+  const workerJob = jobs.run('worker-t1')
+  const childJob = jobs.run('child-settled')
+  const tree = {
+    waitForTreeWork: vi.fn(async () => false),
+    capacityOf: () => ({ running: 1 }),
+    listDescendants: async () => [{ kind: 'child', id: 'child-active', activity: 'running' }, { kind: 'child', id: 'child-settled', activity: 'inactive' }],
+    interrupt: vi.fn(() => { killedBeforeInterrupt = jobs.service.kill.mock.calls.length }),
+  }
+  const host = { get: (name: string) => name === 'subagents' ? tree : name === 'jobs' ? jobs.service : undefined,
+    agents: { get: (id: string) => id === 'worker-t1' ? agent : undefined } } as unknown as Context
+  await stopBackground(host, 'worker-t1', 'assignment ended')
+  expect(killedBeforeInterrupt).toBe(0)
+  expect(jobs.service.kill).toHaveBeenCalledWith(workerJob, 'worker-t1', 'assignment ended')
+  expect(jobs.service.kill).toHaveBeenCalledWith(childJob, 'child-settled', 'assignment ended')
 })

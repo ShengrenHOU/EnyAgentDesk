@@ -83,3 +83,31 @@ it('retains a sanitized spawn failure rather than replacing it with a generic re
   })
   expect(reports.at(-1)).toContain('spawn failed (Error code=ENOENT)')
 })
+
+it('closes the bridge on terminal SDK error and recovers ready status on confirmed intake', async () => {
+  const controller = new AbortController()
+  const reports: { state: string; detail: string }[] = []
+  const script = "console.log(JSON.stringify({type:'status',state:'error',diagnostic:{stage:'sdk',reason:'failure'}}));process.stdin.resume();process.stdin.on('end',()=>process.exit(0))"
+  const timer = setTimeout(() => controller.abort(), 3000)
+  try {
+    await consumeLarkBridge([process.execPath, '-e', script], controller.signal, async () => {}, (state, detail) => {
+      reports.push({ state, detail })
+      if (detail.includes('command stopped')) controller.abort()
+    })
+  } finally { clearTimeout(timer) }
+  expect(reports.some(item => item.detail.includes('command stopped'))).toBe(true)
+
+  const rec = new AbortController(), states: string[] = []
+  const recoverScript = `
+    process.stderr.write(JSON.stringify({stage:'sdk',reason:'connection'})+'\\n');
+    const frame = {type:'event',deliveryId:'00000000-0000-4000-8000-000000000009',eventType:'task.task.update_user_access_v2',eventId:'evt-9',at:'1794500000000',payload:{}};
+    setTimeout(()=>console.log(JSON.stringify(frame)),20);
+    process.stdin.on('end',()=>process.exit(0));
+  `
+  await consumeLarkBridge([process.execPath, '-e', recoverScript], rec.signal, async () => {}, state => {
+    states.push(state)
+    if (states.includes('error') && state === 'ready') rec.abort()
+  })
+  expect(states).toContain('error')
+  expect(states.at(-1)).toBe('ready')
+})

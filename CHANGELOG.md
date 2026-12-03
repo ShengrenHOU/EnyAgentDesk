@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.14 (2026-12-03)
+
+- Omit the excluded private export test entry when syncing `docs/007-architecture.md` into the public snapshot, and use `pnpm check:native` for local Windows package preparation while full Linux/Windows/verify gates govern public promotion.
+
+## 0.9.13 (2026-12-03)
+
+- Use the native DSH task-tree lifecycle for worker handoffs, and interrupt active subagents before killing worker and descendant shell jobs on teardown. (#410, #414)
+- Reconnect Feishu events after terminal SDK failures, clean up Windows bridge process trees on stop timeout, and recover connection health on confirmed intake. (#412, #414)
+- Open the original Ticket directly from its worker Session and support explicit same-scope revisions of completed workbench Tasks. (#388)
+- Preserve `Later` signals and validation root causes in `ProductionTriage.maintain`, retain `ImContextReadError` causes, and replace the 3-second discussion modal poll with `VIEW_CHANGE` SSE refreshes. (#414)
+- Harden Windows CI runner validation, loopback `Origin` and cookie sign-in in setup helpers, and align `001`/`007` domain, Effects priority, Schema 16, tool tables and automated doc checks. (#387, #395, #414)
+
+Upgrade note: no database schema, dependency, source-scope or execution-permission change from 0.9.12.
+
 ## 0.9.12 (2026-11-25)
 
 - Authenticate activation settings and send the local origin on the first dispatch control request. (#405)

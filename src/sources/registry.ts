@@ -174,7 +174,7 @@ export class SourceRegistry implements SourceScope {
         // Never return previously read private text or persist CLI stderr after a permission/read failure.
         const retryable = error instanceof ImContextReadError ? error.retryable
           : error instanceof CliError && (error.code === undefined || error.code === 408 || error.code === 429 || error.code >= 500 && error.code <= 599)
-        throw new ImContextReadError(retryable)
+        throw new ImContextReadError(retryable, { cause: error })
       }
     } }
   }

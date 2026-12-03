@@ -20,7 +20,9 @@ try {
   }
   exit 0
 } catch {
-  $receipt = [ordered]@{ at = (Get-Date).ToString('o'); port = $settings.port; result = 'failed'; detail = 'Launcher failed or did not report a running instance' }
+  $raw = if ($_.Exception -and $_.Exception.Message) { $_.Exception.Message } else { 'Launcher failed or did not report a running instance' }
+  $sanitized = ($raw -replace 'token=[^\s"&'']+', 'token=[redacted]').Substring(0, [Math]::Min(240, ($raw -replace 'token=[^\s"&'']+', 'token=[redacted]').Length))
+  $receipt = [ordered]@{ at = (Get-Date).ToString('o'); port = $settings.port; result = 'failed'; detail = "Launcher failed: $sanitized" }
   $path = Join-Path $receiptDirectory ((Get-Date -Format 'yyyyMMdd-HHmmss') + '.json')
   [System.IO.File]::WriteAllText($path, ($receipt | ConvertTo-Json), (New-Object System.Text.UTF8Encoding $false))
   exit 1

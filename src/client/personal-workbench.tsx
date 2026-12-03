@@ -40,8 +40,15 @@ interface Props {
 }
 async function read<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`/api/superagent-workbench/${path}`, init)
-  if (!response.ok) throw new Error((await response.json()).error ?? `Workbench request failed (${response.status})`)
-  return response.json()
+  const text = await response.text()
+  let body: unknown = null
+  try { body = text ? JSON.parse(text) : null } catch { body = null }
+  if (!response.ok) {
+    const detail = body && typeof body === 'object' && 'error' in body && typeof body.error === 'string' ? body.error : undefined
+    throw new Error(detail ?? `Workbench request failed (${response.status})`)
+  }
+  if (body === null && text) throw new Error('Invalid JSON response')
+  return body as T
 }
 /** A one-click decision still passes through the authenticated owner answer route, not a browser-supplied identity. */
 interface ReplyTarget { ticketId: string; title: string; attentionId?: string; question?: string

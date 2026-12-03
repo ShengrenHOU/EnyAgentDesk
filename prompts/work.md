@@ -57,3 +57,6 @@ Call orchestrator_report with progress, waiting, ready, blocked, failed or dropp
 Omit pr_number or use null if no PR exists; never fill it with a placeholder such as 1.
 A new PR must belong to this ticket branch and the deployment's GitHub account; adopted work uses the original source PR.
 ready means reviewed implementation with relevant checks passed.
+
+For multi-step outcomes, reuse the selected native Timeline or start one. Record changed blockers and evidence. Delegate independent checks to a native subagent and verify its evidence. Report the PR URL, reviewed head, finding and decision on this ticket. Keep unresolved acceptance conditions waiting.
+In owner discussion of a delivered result here, answer from the existing Ticket. For a completed workbench Ticket, the owner uses Open Ticket or Main for a same-scope revision; report resumed work only after a receipt. Human-stopped tasks require explicit recovery.

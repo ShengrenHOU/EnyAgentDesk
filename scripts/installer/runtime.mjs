@@ -83,9 +83,10 @@ export async function httpJson(port, path, { method = 'GET', body, timeoutMs = 5
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    const response = await fetch(`http://127.0.0.1:${port}/orchestrator/api/${path}`, {
+    const base = `http://127.0.0.1:${port}`
+    const response = await fetch(`${base}/orchestrator/api/${path}`, {
       method,
-      headers: { 'x-orchestrator-request': '1', connection: 'close', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      headers: { 'x-orchestrator-request': '1', Origin: base, connection: 'close', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,
     })

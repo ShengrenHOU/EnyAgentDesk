@@ -42,8 +42,14 @@ export async function consumeLarkBridge(command: readonly string[], signal: Abor
     const stop = () => {
       if (termination) return
       child.stdin.end()
-      // EOF reaches the brokered SDK child so it can close its connection before the wrapper exits.
-      termination = setTimeout(() => child.kill('SIGTERM'), 5000)
+      // EOF reaches the brokered SDK child so it can close its connection before the wrapper exits; kill the tree on timeout.
+      termination = setTimeout(() => {
+        if (process.platform === 'win32' && child.pid) {
+          spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill('SIGTERM'))
+        } else {
+          child.kill('SIGTERM')
+        }
+      }, 5000)
     }
     signal.addEventListener('abort', stop, { once: true })
     child.stdin.on('error', error => { if (!signal.aborted) failed(`Feishu ack failed (${larkErrorCode(error)}); reconnecting`); stop() })
@@ -57,13 +63,14 @@ export async function consumeLarkBridge(command: readonly string[], signal: Abor
         if (value?.type === 'status') {
           const status = Status.parse(value)
           if (status.state === 'ready') { lastFailure = ''; report('ready', 'Feishu event transport ready') }
-          else if (status.state === 'error') failed(`Feishu ${status.diagnostic ? diagnosticText(status.diagnostic) : 'transport error'}`)
+          else if (status.state === 'error') { failed(`Feishu ${status.diagnostic ? diagnosticText(status.diagnostic) : 'transport error'}`); stop() }
           else report('starting', `Feishu event transport ${status.state}${lastFailure ? `; last failure: ${lastFailure}` : ''}`)
           return
         }
         event = BridgeEventSchema.parse(value)
         stage = 'persistence'
         await receive(event)
+        if (lastFailure) { lastFailure = ''; report('ready', 'Feishu event transport ready') }
         stage = 'ack'
         if (!signal.aborted && !child.stdin.destroyed) child.stdin.write(JSON.stringify({ type: 'ack', deliveryId: event.deliveryId }) + '\n')
       }).catch(error => {

@@ -1,6 +1,7 @@
 /** Native discussion action; the Host captures source history and owns delegation receipts. */
 import { useEffect, useRef, useState } from 'react'
 import { answerAttention } from './api.ts'
+import { VIEW_CHANGE, viewEventsEnabled } from './view-events.ts'
 import type { WorkbenchRequest, WorkbenchUpdate, discussionTasks } from '../sources/workbench.ts'
 import { when, type T } from './text.ts'
 import { Button, Icon, Modal, Tag, type TagTone } from './controls.tsx'
@@ -15,8 +16,14 @@ interface Discussion {
 type Request = Discussion['requests'][number]
 type Task = Request['tickets'][number]
 async function answer<T>(response: Response): Promise<T> {
-  const body = await response.json()
-  if (!response.ok) throw new Error(body.error || `Request failed (${response.status})`)
+  const text = await response.text()
+  let body: unknown = null
+  try { body = text ? JSON.parse(text) : null } catch { body = null }
+  if (!response.ok) {
+    const detail = body && typeof body === 'object' && 'error' in body && typeof body.error === 'string' ? body.error : undefined
+    throw new Error(detail || `Request failed (${response.status})`)
+  }
+  if (body === null && text) throw new Error('Invalid JSON response')
   return body as T
 }
 
@@ -101,16 +108,27 @@ export function WorkbenchAction({ sessionId, t, openTicket }: { sessionId: strin
   useEffect(() => {
     if (!open) return
     const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout>
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let running = false, queued = false
     const refresh = async () => {
+      if (running) { queued = true; return }
+      running = true
       try {
-        const current = await answer<Discussion>(await fetch(`/api/superagent-workbench/discussion?sessionId=${encodeURIComponent(sessionId)}`, { signal: controller.signal }))
-        if (!controller.signal.aborted) { setState(current); setSummary(summarize(sessionId, current)) }
+        do {
+          queued = false
+          const current = await answer<Discussion>(await fetch(`/api/superagent-workbench/discussion?sessionId=${encodeURIComponent(sessionId)}`, { signal: controller.signal }))
+          if (!controller.signal.aborted) { setState(current); setSummary(summarize(sessionId, current)); setError('') }
+        } while (queued && !controller.signal.aborted)
       } catch (failure) { if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : String(failure)) }
-      finally { if (!controller.signal.aborted) timer = setTimeout(refresh, 3000) }
+      finally {
+        running = false
+        if (!controller.signal.aborted && !viewEventsEnabled()) timer = setTimeout(() => { void refresh() }, 15_000)
+      }
     }
+    const onChange = () => { clearTimeout(timer); void refresh() }
+    document.addEventListener(VIEW_CHANGE, onChange)
     setState(undefined); void refresh()
-    return () => { controller.abort(); clearTimeout(timer) }
+    return () => { controller.abort(); clearTimeout(timer); document.removeEventListener(VIEW_CHANGE, onChange) }
   }, [open, sessionId])
   useEffect(() => { if (target) field.current?.focus() }, [target])
   const choose = (task: Task) => {

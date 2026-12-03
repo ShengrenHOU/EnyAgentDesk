@@ -14,11 +14,18 @@ interface Jobs {
   readonly events: { subscribe(filter: { owner: string }, listener: (event: { type: string }) => void): () => void }
 }
 /** What the Executor uses of DSH's subagents: joining a worker's subagents that work, its subagents, and releasing them. */
-interface Subagents {
+interface LegacySubagents {
   waitForChildren(parent: Agent): Promise<boolean>
   listChildren(parentSessionId: string): Promise<readonly { id: string }[]>
   drainChildren(parent: Agent, childIds: readonly string[]): Promise<void>
 }
+interface NativeTree {
+  waitForTreeWork(root: Agent): Promise<boolean>
+  capacityOf(root: Agent): { running: number }
+  listDescendants(root: SessionId): Promise<readonly { id: SessionId; kind: string; activity?: string }[]>
+  interrupt(id: SessionId, authority: { kind: 'ancestor'; agent: Agent }): void
+}
+type Subagents = LegacySubagents | NativeTree
 /** How long a stop waits for a killed job to end, collecting its end so the worker is not woken to hear of it. */
 const KILL_WAIT_MS = 10_000
 /** How long a release of subagents may take; it can hold up a shutdown, so DSH's own callers bound it too. */
@@ -49,7 +56,7 @@ const joins = new WeakMap<Agent, Promise<boolean>>()
 function childrenEnd(subagents: Subagents, agent: Agent): Promise<boolean> {
   let join = joins.get(agent)
   if (!join) {
-    join = subagents.waitForChildren(agent).finally(() => { joins.delete(agent) })
+    join = ('waitForTreeWork' in subagents ? subagents.waitForTreeWork(agent) : subagents.waitForChildren(agent)).finally(() => { joins.delete(agent) })
     joins.set(agent, join)
   }
   return join
@@ -70,6 +77,7 @@ export const runningJobs = (ctx: Context, sessionId: string, except?: ReadonlySe
 export async function hasLiveSubagents(ctx: Context, agent: Agent): Promise<boolean> {
   const subagents = subagentsOf(ctx)
   if (!subagents) return false
+  if ('capacityOf' in subagents) return subagents.capacityOf(agent).running > 0
   const children = await subagents.listChildren(agent.id)
   return children.some(child => !!ctx.agents.get(child.id as SessionId))
 }
@@ -153,9 +161,21 @@ export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = fals
   const subagents = subagentsOf(ctx)
   if (!subagents) return
   // The catalog lists every subagent the Session had; one that ended has no agent.
-  const live = (await subagents.listChildren(agent.id)).map(child => child.id).filter(id => ctx.agents.get(id as SessionId))
-  if (!live.length) return
-  try { await until(subagents.drainChildren(agent, live), undefined, DRAIN_LIMIT_MS) }
+  let draining: Promise<unknown>
+  if ('waitForTreeWork' in subagents) {
+    if (!subagents.capacityOf(agent).running) return
+    // A tree drain permanently closes this root. An assignment handoff must allow later children.
+    const descendants = await subagents.listDescendants(agent.id)
+    for (const child of descendants) {
+      if (child.kind === 'child' && child.activity === 'running') subagents.interrupt(child.id, { kind: 'ancestor', agent })
+    }
+    draining = subagents.waitForTreeWork(agent)
+  } else {
+    const live = (await subagents.listChildren(agent.id)).map(child => child.id).filter(id => ctx.agents.get(id as SessionId))
+    if (!live.length) return
+    draining = subagents.drainChildren(agent, live)
+  }
+  try { await until(draining, undefined, DRAIN_LIMIT_MS) }
   finally {
     if (agent.status !== 'idle') cancelled.add(agent)
     agent.cancel({ kind: 'user' }, { keepInbox })
@@ -164,13 +184,25 @@ export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = fals
 }
 
 /**
- * Stop what a worker runs in the background once its Assignment ends: kill its shell jobs and release its subagents (see
- * `stopSubagents`). A Session not loaded has no subagent at work. One failure stops nothing else.
+ * Stop what a worker runs in the background once its Assignment ends: release its subagents first (see `stopSubagents`) so
+ * they cannot start new shell jobs, then kill shell jobs owned by the worker or any of its descendant subagent Sessions. A
+ * Session not loaded has no subagent at work. One failure stops nothing else.
  */
 export async function stopBackground(ctx: Context, sessionId: string, reason: string, keepInbox = false): Promise<void> {
   const failures: unknown[] = []
-  await killJobs(ctx, sessionId, reason).catch((error: unknown) => { failures.push(error) })
   const agent = ctx.agents.get(sessionId as SessionId)
   if (agent) await stopSubagents(ctx, agent, keepInbox).catch((error: unknown) => { failures.push(error) })
+  const subagents = subagentsOf(ctx)
+  let descendants: readonly string[] = []
+  if (agent && subagents) {
+    try {
+      descendants = 'waitForTreeWork' in subagents
+        ? (await subagents.listDescendants(sessionId as SessionId)).map(child => child.id)
+        : (await subagents.listChildren(sessionId)).map(child => child.id)
+    } catch (error) { failures.push(error) }
+  }
+  for (const owner of new Set([sessionId, ...descendants])) {
+    await killJobs(ctx, owner, reason).catch((error: unknown) => { failures.push(error) })
+  }
   if (failures.length) throw new AggregateError(failures, `Stopping the background work of ${sessionId} failed`)
 }

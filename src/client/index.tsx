@@ -126,7 +126,9 @@ export function apply(ctx: ClientContext): void {
       if (!conversation) throw new Error('Conversation is unavailable')
       return conversation.send(text)
     } }),
-  }, (props: Parameters<typeof OwnerDesk>[0]) => <OwnerDesk {...props} openTicket={showTicket}
+  }, (props: Parameters<typeof OwnerDesk>[0]) => props.sessionId.startsWith('worker-')
+    ? <Button size="sm" variant="outline" onClick={() => showTicket(props.sessionId.slice('worker-'.length))}>{props.t('openTicket')}</Button>
+    : <OwnerDesk {...props} openTicket={showTicket}
     openMain={(id, signal) => openNativeSession(ctx, id, signal)} />))
   // DSH owns the Turn and source message; the selected reply only adds a quoted context to the native send.
   ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({

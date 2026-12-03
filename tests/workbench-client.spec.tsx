@@ -4,6 +4,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { WorkbenchAction } from '../src/client/workbench.tsx'
+import { VIEW_CHANGE } from '../src/client/view-events.ts'
 import { zh } from '../src/client/locales.ts'
 import type { T } from '../src/client/text.ts'
 
@@ -152,4 +153,20 @@ it('marks a Session row with in-progress work and no badge without linked work',
   await act(async () => { root!.render(<WorkbenchAction sessionId="discussion-idle" t={t} openTicket={() => {}} />) })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   expect(document.querySelector('.dt-workbench-badge')).toBeNull()
+})
+
+it('refreshes on VIEW_CHANGE events and surfaces non-JSON gateway failures cleanly', async () => {
+  let count = 0
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (String(url).includes('/summary')) return Response.json({ sessionId: 'discussion-sse', active: 0, attention: 0 })
+    count += 1
+    if (count === 1) return new Response('<html>502 Bad Gateway</html>', { status: 502, headers: { 'content-type': 'text/html' } })
+    return Response.json({ ...state, sessionId: 'discussion-sse', requests: [{ triggerId: 'r1', at: '', instruction: 'Refreshed', tickets: [{ id: 't-sse', title: 'SSE Task', ended: null }] }] })
+  }))
+  const container = document.createElement('div'); document.body.append(container); root = createRoot(container)
+  await act(async () => { root!.render(<WorkbenchAction sessionId="discussion-sse" t={t} openTicket={() => {}} />) })
+  await act(async () => { container.querySelector('button')!.click() })
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain('Request failed (502)')
+  await act(async () => { document.dispatchEvent(new Event(VIEW_CHANGE)) })
+  expect(document.body.textContent).toContain('SSE Task')
 })

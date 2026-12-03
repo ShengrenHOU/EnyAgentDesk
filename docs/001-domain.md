@@ -33,14 +33,15 @@ Source, Thread, Eval, Mandate and Subscription form the core domain; the rest su
 | Eval | The judgement on a batch of Triggers, in two layers: gate and assessment | Input: the Trigger batch, a Thread snapshot, every Ticket on the Thread including ended ones, and the current Policy. Output: a Decision. Holds no state | Decides whether new work starts, goes on or stops |
 | Mandate | What an accept grants: the Policy version, the scope, the strength, the matched rules, the sender's identity on that Source and how the Source received the Trigger | Immutable; wider scope means a new Ticket. A Ticket's end does not end it: only a person's stop withdraws it, and a Policy that no longer holds it revokes it. Revalidated against the current Policy before an ended Ticket resumes | States why the work may be done, and how far it may go |
 | Ticket | A unit of authorized work | Only Eval creates one. Refers to its Mandate; holds its Channels and Inputs. Goes open → ended, and back to open when a person's message on one of its Threads resumes it, unless a person stopped it. Defines its own state instead of following the Executor's | Owns the execution and its reports |
+| Line | A long-lived owner goal that groups Tickets across stages and Sessions, such as one counterparty negotiation | The main Session judges whether new work continues it and records the evidence; the line itself grants no authority, changes no Mandate and routes nothing by itself. A Ticket belongs to at most one line. A line closes only when none of its Tickets is open, and stays closed until an explicit reopen with evidence; a message never reopens it | Keeps one goal's history together so later work continues the same Ticket instead of opening an unrelated one |
 | Assignment | The binding of a Ticket to one Executor instance | A Ticket has several over time. Goes pending → running → ended independently of the Ticket. Only its final report may end the Ticket on the Executor's side | The Executor is outside the domain, but who executes must be inside it |
-| Subscription | A many-to-many relation between Tickets and Threads, held by the Thread | A matching Trigger fans out to every live subscribed Ticket, with no check of who sent it; a person's message that reaches a Ticket this way takes no Eval. A Thread an Executor follows for context reaches its Ticket the same way, but lends it no authority and does not resume it. An ended Ticket keeps its Subscriptions, including that of a pull request that closed or merged: a person's message resumes it under the same Mandate, with no Eval or Decision; messages from bots and CI do not reach it, since its Executor reads its Threads again when it resumes. A Ticket a person stopped receives nothing. The main Session attaches a Thread to an existing Ticket only when its message points at that Ticket explicitly. A person can drop every Subscription on a Thread; an Executor can drop only its own Ticket's Subscription to a Thread it finds unrelated, except the Thread its Ticket started on and a Thread a Source made it follow, such as its pull request's | Later discussion reaches the Executor without anyone mentioning the agent again |
+| Subscription | A many-to-many relation between Tickets and Threads, held by the Thread | A matching Trigger fans out to every live subscribed Ticket, with no check of who sent it; a person's message that reaches a Ticket this way takes no Eval. A Thread an Executor follows for context reaches its Ticket the same way, but lends it no authority and does not resume it. An ended Ticket keeps its Subscriptions, including that of a pull request that closed or merged: a person's message resumes it under the same Mandate, with no Eval or Decision; messages from bots and CI do not reach it, since its Executor reads its Threads again when it resumes. A Ticket a person stopped receives nothing. The main Session attaches a Thread to an existing Ticket only when its message points at that Ticket explicitly or continues that Ticket's line with recorded evidence; the line never subscribes a Thread by itself. A person can drop every Subscription on a Thread; an Executor can drop only its own Ticket's Subscription to a Thread it finds unrelated, except the Thread its Ticket started on and a Thread a Source made it follow, such as its pull request's | Later discussion reaches the Executor without anyone mentioning the agent again |
 
 A person is not a domain concept. A Trigger carries its actor's identifier as the Source gives it. An allowed list is a Source's part of the Policy, in that Source's identities. That one person has accounts on several Sources is prompt text that the agents read when they need it.
 
 The Executor, with its Sessions and directories, is outside the domain and connects through Assignments.
 
-Aggregates: a Source holds its read position. A Thread holds its Subscriptions, its running Eval, which runs serially and merges Triggers that arrive meanwhile into the next batch, and its Decision history. A Ticket holds its Assignments, Channels and Inputs, and refers to Decisions by id.
+Aggregates: a Source holds its read position. A Thread holds its Subscriptions, its running Eval, which runs serially and merges Triggers that arrive meanwhile into the next batch, and its Decision history. A Ticket holds its Assignments, Channels and Inputs, and refers to Decisions by id. A Line holds its Ticket membership, order and judgement evidence; Tickets keep their own authorization and state, so a Line organizes goals without owning execution.
 
 ## Rejected concepts
 
@@ -58,6 +59,7 @@ Aggregates: a Source holds its read position. A Thread holds its Subscriptions, 
 | Cancelling running Tickets on a Policy change | A cancelled change leaves half-finished work; the change is recorded and delivered instead |
 | Locking all of an Executor Session's tools when it fails or blocks | It would refuse a person working directly in the Session, and the report after recovery; pausing automatic input is enough |
 | Inferring "waiting on a person" from a report's free text | The classification needs structured facts; the Executor asks through a structured field |
+| Automatic line matching by keywords, sender or source metadata | A line is the main Session's semantic judgement recorded with evidence; an automatic rule could move work into the wrong Session and would hide the reason |
 
 ## What is reusable
 
@@ -65,10 +67,12 @@ The concepts above and their rules are reusable. The Source implementations, the
 
 | Part | In this repository |
 | --- | --- |
-| Source | Feishu: live events, history recovery, polling of subscribed topics. GitHub: notifications, subscribed Issues and pull requests, CI changes, pull requests merged or closed, and, where switched on, every new Issue, pull request and comment in the repository and the default branch's CI |
+| Source | `github` (notifications, subscribed Issues and pull requests, CI changes, pull requests merged or closed, and optional repository-wide observations); `feishu` (bot live events, history recovery and subscribed topics); `activity` (owner user-identity Feishu message/document activity and read-only WeChat MCP intake); `mail`, `task` and `calendar` (personal workspace read-only intake and event reconciliation, sharing the `lark-account` user binding and event transport); `workbench` (explicit owner discussion delegation and linked-task status) |
 | Policy | Assessment rules, and each Source's allowed list, its sync, its bot list and its admission table |
-| Executor | A DSH Executor Session and a directory per Ticket, in an execution environment whose variables the Executor and the Sources register |
-| Channel | Feishu topic replies, GitHub comments and review thread replies |
+| Executor | A DSH Executor Session (`dsh`) or an optional local Codex thread (`codex`), with one directory per Ticket in an execution environment whose variables the Executor and the Sources register |
+| Channel | Feishu topic replies, GitHub comments and review thread replies, and owner workbench notices |
+
+Operational coordination pipelines built over these concepts — passive IM intake ownership (`TriageHandoff`), accumulation windows (`AutomaticTriage`), isolated batch judgments (`ProductionTriage`), read-only cross-batch projections (`TriageMatters`), native Host Schedule reminders (`Automation`), and segmented `Main Session` rotation — are application-layer lifecycles and projections rather than separate domain entities.
 
 ## Glossary
 
@@ -92,13 +96,14 @@ A reference list of the terms this and the later documents use, with their Chine
 | Decision | 决定 | The result of Eval |
 | Mandate | 授权 | What an accept grants: strength, scope and the Policy version it relied on |
 | Ticket | 工单 | A unit of authorized work |
+| Line | 主线 | A long-lived owner goal grouping Tickets across stages and Sessions, with the recorded judgement for each link |
 | Assignment | 派工 | The binding of a Ticket to one Executor instance |
 | Subscription | 订阅 | The relation between a Ticket and a Thread |
 | Fan-out | 扇出 | Delivering Triggers of a subscribed Thread to a Ticket as context |
 | Executor | 执行器 | The port that runs Assignments: one Executor Session and one directory per Ticket |
 | Execution environment | 执行环境 | Where Executor Sessions and the prepare command run: variables that the Executor and the Sources register, each with a key, a value and a description |
 | Report | 报告 | The state an Assignment reports to its Ticket |
-| Attention | 待人工决定 | A question on a Ticket that waits for a person's answer |
+| Attention | 待人工决定 | A question on a Ticket that waits for a person's answer, with an optional recommendation, evidence, risk and draft that are advice only |
 | Disposition | 去向 | The record of a Trigger being filtered, evaluated or fanned out |
 | Input | 输入 | Context delivered to a Ticket: fanned-out Triggers, Policy changes, resumes and text |
 | Scope | 范围 | The work a Mandate allows |

@@ -58,13 +58,13 @@ async function main() {
   const logger = Object.fromEntries(['debug', 'info', 'warn', 'error', 'trace'].map(name => [name, (...args) => {
     if (name === 'error') process.stderr.write(JSON.stringify(safeDiagnostic('sdk', args.at(-1))) + '\n')
   }]))
+  let stopping = false
+  const stop = (code = 0) => { if (stopping) return; stopping = true; client.close({ force: true }); lines.close(); process.exit(code) }
   const client = new WSClient({ appId, appSecret: process.env.FEISHU_APP_SECRET, logger, loggerLevel: LoggerLevel.error,
     onReady: () => status('ready'), onReconnecting: () => status('reconnecting'), onReconnected: () => status('ready'),
-    onError: error => status('error', safeDiagnostic('sdk', error)) })
+    onError: error => { status('error', safeDiagnostic('sdk', error)); setImmediate(() => stop(1)) } })
   delete process.env.FEISHU_APP_SECRET
-  let stopping = false
-  const stop = () => { if (stopping) return; stopping = true; client.close({ force: true }); lines.close(); process.exit(0) }
-  process.once('SIGTERM', stop); process.once('SIGINT', stop); lines.once('close', stop)
+  process.once('SIGTERM', () => stop(0)); process.once('SIGINT', () => stop(0)); lines.once('close', () => stop(0))
   await client.start({ eventDispatcher: bridgeDispatcher(deliver) })
 }
 

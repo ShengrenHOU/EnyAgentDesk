@@ -265,8 +265,12 @@ def _activate(config, config_path, release_dir, pnpm_js, receipt_path, candidate
         receipt.update(status='activated', stage='complete', runtime=result['runtime'], observed=observation(result), afterTickets=len(after_db['tickets']))
         return receipt
     except Exception as error:
+        import re as _re
+        def _safe_err(exc):
+            msg = str(exc) if isinstance(exc, (RuntimeError, ValueError)) else f'{type(exc).__name__}: {exc}'
+            return _re.sub(r'token=[^\s"&\'"]+', 'token=[redacted]', msg)[:400]
         receipt['status'] = 'failed'
-        receipt['error'] = str(error) if isinstance(error, (RuntimeError, ValueError)) else type(error).__name__
+        receipt['error'] = _safe_err(error)
         if stopped:
             receipt['rollback'] = 'running'
             receipt['failedStage'] = receipt['stage']
@@ -299,7 +303,7 @@ def _activate(config, config_path, release_dir, pnpm_js, receipt_path, candidate
                 receipt['observed'] = observation(restored)
             except Exception as rollback:
                 receipt['rollback'] = 'failed'
-                receipt['rollbackError'] = str(rollback) if isinstance(rollback, RuntimeError) else type(rollback).__name__
+                receipt['rollbackError'] = _safe_err(rollback)
                 try:
                     if database(db)['schema'] != before_db['schema']:
                         raise RuntimeError('Database schema needs explicit recovery')

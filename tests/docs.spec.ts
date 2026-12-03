@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -62,7 +62,34 @@ describe('documentation', () => {
   })
   it('lists every test in the test table of 007 Architecture, and only files that exist', () => {
     const tests = listed('Tests')
-    expect(files('tests').filter(path => /\.spec\.tsx?$/.test(path) && !tests.includes(path))).toEqual([])
+    expect(files('tests').filter(path => /(?:\.spec\.tsx?$|^tests\/test_.*\.py$)/.test(path) && !tests.includes(path))).toEqual([])
     expect(tests.filter(path => !existsSync(join(ROOT, path)))).toEqual([])
+  })
+  it('documents every registered Source kind in 001 Domain and every Effect kind in 007 Architecture', async () => {
+    const domain = read('docs/001-domain.md')
+    const sourceKinds: string[] = []
+    for (const path of files('src/sources')) {
+      if (!/Kind\b/.test(read(path))) continue
+      const mod = await import(pathToFileURL(join(ROOT, path)).href) as Record<string, unknown>
+      for (const [key, entry] of Object.entries(mod)) {
+        const value = typeof entry === 'function' && /Kind$/.test(key) ? (entry as (arg?: unknown) => unknown)({}) : entry
+        if (value && typeof value === 'object' && 'kind' in value && 'title' in value && 'schema' in value && 'health' in value && typeof value.kind === 'string') {
+          sourceKinds.push(value.kind)
+        }
+      }
+    }
+    const uniqueSources = [...new Set(sourceKinds)].sort()
+    expect(uniqueSources).toEqual(['activity', 'calendar', 'feishu', 'github', 'mail', 'task', 'workbench'])
+    expect(uniqueSources.filter(kind => !domain.includes(`\`${kind}\``))).toEqual([])
+
+    const effectsSource = read('src/app/effects.ts')
+    const block = /export interface EffectPayloads \{([\s\S]*?)\n\}/.exec(effectsSource)?.[1] ?? ''
+    const effectKinds = [...block.matchAll(/^\s{2}([a-zA-Z]+):/gm)].map(match => match[1]!)
+    expect(effectKinds.length).toBeGreaterThanOrEqual(20)
+    const arch = read('docs/007-architecture.md')
+    const effectsStart = arch.indexOf('### Effects')
+    const effectsEnd = arch.indexOf('### Sources', effectsStart)
+    const effectsSection = arch.slice(effectsStart, effectsEnd)
+    expect(effectKinds.filter(kind => !effectsSection.includes(`\`${kind}\``))).toEqual([])
   })
 })

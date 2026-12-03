@@ -185,7 +185,7 @@ The module is a plain application service over the Store's KV records and Ticket
 
 `Effects` (`src/app/effects.ts`) is the durable side-effect queue. A command calls `enqueue(kind, key, payload)` inside its transaction; execution begins only after commit.
 
-Each kind/key pair has one row. Enqueuing the same waiting key replaces its payload and makes it due immediately without changing queue order. `handle(kind, run, options)` registers one handler per kind. It processes due rows oldest first, up to the concurrency limit.
+Each kind/key pair has one row. Enqueuing the same waiting key replaces its payload and makes it due immediately without changing sequence order. `handle(kind, run, options)` registers one handler per kind. It processes due rows by descending priority (`COALESCE(json_extract(value, '$.priority'), 0) DESC, seq`) — explicit owner assessments carry `priority: 100` ahead of inferred work (`0`), and equal-priority rows run oldest first — up to the concurrency limit.
 
 `enqueueAt` retains a future operation in the same queue. One queue-owned timer wakes its nearest future attempt. Capacity changes kick due work. Candidate consumption/resume events register fenced `evalDeadline` operations, and production consumption registers generation-fenced `triageDeadline` operations. Configuration changes reconcile only current evaluations and production waits. No periodic Runtime pass drives their expiry.
 
@@ -202,9 +202,15 @@ Failures retry with exponential backoff. Throwing `Later` defers work without co
 | `followupFire` | Followups | Resumes a due retained check after current state and authority validation | 1, none while paused | Ticket lifecycle reactivates held waits |
 | `followupCleanup` | Followups | Deletes one cancelled reminder by its retained native identity | 1 | Queue retry |
 | `followupRestore` | Followups | Reconciles pending native create/delete outcomes on startup or configuration recovery | 1 | Queue retry |
-| `assessment` | MasterAssessor | Queues at most one unread candidate notice in the main Session, holding remaining assessments durably outside its inbox; after consumption starts the Eval deadline. Stale candidate notices are pruned without removing owner messages or worker reports | 4, none while paused | 2 s doubling to 60 s |
-| `launch` | DshExecutor | Launches a pending Assignment: prepare command, Executor Session, assignment message | The free worker slots, none while paused | A passing failure of the model provider or the network runs again after 5 s doubling to 300 s, three times; any other failure, and a failed prepare command, fails its Ticket. One held by a pause or by full worker slots tries again after 5 s |
-| `delivery` | DshExecutor | Hands a Ticket's waiting Inputs to its running Assignment, in order | 4, none while paused | 2 s doubling to 60 s; one that waits for a worker slot tries again after 2 s |
+| `mainRotate` | MainSessions | Rotates an idle Main segment after 20,000 records, preserves context and commits the pointer transition | 1 | Queue retry |
+| `mainForward` | MainSessions | Forwards interactive arrivals from quiescing or retired Main segments to the current Main segment | 1, in order | Queue retry |
+| `mainContext` | MainSessions | Forwards non-waking background context across Main segment transitions without blocking interactive wakes | 1, in order | Queue retry |
+| `mainRetire` | MainSessions | Rebinds native Schedule targets, archives inactive prior Main segments and disposes owned handles | 1 | Queue retry |
+| `triageAssessment` | ProductionTriage | Delivers or resumes one bounded production IM judgment in its isolated native session | 1, none while paused | Queue retry |
+| `assessment` | MasterAssessor | Queues at most one unread candidate notice in the main Session, holding remaining assessments durably outside its inbox; after consumption starts the Eval deadline (`priority: 100` for explicit owner work). Stale candidate notices are pruned without removing owner messages or worker reports | 4, none while paused | 2 s doubling to 60 s |
+| `launch`, `dshLaunch` | ExecutorRouter / DshExecutor | Launches a pending Assignment (`launch` routes the active executor; `dshLaunch` drives the native DSH session and prepare command) | The free worker slots, none while paused | Transient provider/network failures retry after 5 s doubling to 300 s, three times; other failures fail the Ticket |
+| `delivery`, `dshDelivery` | ExecutorRouter / DshExecutor | Hands a Ticket's waiting Inputs to its running Assignment in order | 4, none while paused | 2 s doubling to 60 s; waits for a worker slot retry after 2 s |
+| `codexStage` | CodexExecutor | Advances or reconciles a durable local Codex App Server turn stage | Free worker slots, none while paused | Bounded retry with turn fence |
 | `relay` | Sessions | Steers a worker's report or question, or a person's follow-up, into the main Session's turn | 1, in queue order | 2 s doubling to 60 s |
 | `notice` | Sessions | Injects a notice into the main Session without waking it | 1, in queue order | 2 s doubling to 60 s |
 | `reply` | Outbox | Sends a message for a Channel through its Source, after the earlier messages of its Ticket to its conversation that have not failed three times; withdrawing the message cancels it | 1, none while paused | 5 s doubling to 300 s; one whose Source is off, or behind an earlier message, tries again after 5 s |
@@ -420,7 +426,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/read-models.ts` | Shared historical statistics and Line projections used by isolated reads |
 | `src/app/read-worker.ts` | Credential-free read-only SQLite transaction and worker termination |
 | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
-| `src/app/migration.ts` | The schema 11 migration: one step from schema 10 that writes every stored record in its current shape |
+| `src/app/migration.ts` | Startup schema upgrades from schema 10 through current schema 16 (`SCHEMA_VERSION`), refusing older or newer schemas |
 | `src/app/effects.ts` | Effects |
 | `src/app/versions.ts` | `Versions`: a record kept as numbered snapshots with a pointer to the current one, for the settings and the prompts |
 | `src/app/cache.ts` | `TextCache`: texts kept in memory within a size, the least recently used dropped first |
@@ -432,13 +438,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/host-schedule.ts` | Native reminder contract and follow-up projection |
 | `src/app/main-sessions.ts` | MainSessions |
 | `src/app/sessions.ts` | Sessions |
-| `src/app/memory-tools.ts` | Scoped forwarding of installed native memory tools, preserving provider execution and refusing stale bindings |
-
-The optional native-memory integration in `integrations/dsh-memory` retains an
-immutable MIT upstream package and a pnpm-managed patch. It declares trusted
-parented coordinator presets without changing parent lineage or treating actual
-subagents as root conversations. Sidebar Workspace membership is independent of
-Ticket execution cwd; memory scopes continue to use native cwd/project identity.
+| `src/app/memory-tools.ts` | Scoped forwarding of installed native memory tools (`integrations/dsh-memory` pnpm patch for trusted coordinator presets), preserving provider execution and refusing stale bindings |
 | `src/infra/delivery.ts` | `AgentDelivery`: shared DSH transport for Sessions and Source plugins; delivers once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
@@ -566,17 +566,14 @@ Ticket execution cwd; memory scopes continue to use native cwd/project identity.
 | `src/client/marks.ts` | The marks of the states the views classify: a Ticket's or a Thread's stage, a Source's state and a Decision's outcome, each as a dot, an icon, a tone and a label |
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
-
-`src/sources/github.ts`, `src/sources/feishu.ts`, `src/sources/activity.ts` and `src/sources/lark-workspace.ts` are also the entries of the Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./feishu-watch`, `./activity-watch` and `./lark-workspace-watch`. The bundle's `cordis.patch.yml` inserts them, with Feishu, activity and the workspace Sources disabled.
-| `src/app/followups.ts` | Durable next-check times and idempotent wakeup receipts on delegated tickets, plus their one-way move to a DSH Host Schedule automation |
+| `src/app/followups.ts` | Durable next-check times and idempotent wakeup receipts on delegated tickets, plus automatic/explicit native DSH Host Schedule reminders |
 | `src/app/management.ts` | Ticket priorities, deadlines, pause state and shared ordering |
 | `src/app/tools/followup.ts` | Bounded scheduled follow-up tools |
 | `src/executor/router.ts` | Persistent executor ownership and shared capacity |
-
-
 | `src/app/tools/routing.ts` | Explicit idle executor handoff tool |
-
 | `src/app/tools/management.ts` | Shared agent task priority, deadline and pause controls |
+
+`src/sources/github.ts`, `src/sources/feishu.ts`, `src/sources/activity.ts`, `src/sources/lark-account.ts`, `src/sources/lark-workspace.ts` and `src/sources/workbench-host.ts` are also the entries of the Source and workbench plugins, built by `tsdown.config.ts` and exported in `package.json`. The bundle's `cordis.patch.yml` inserts them with optional Sources disabled by default. The optional native-memory integration in `integrations/dsh-memory` retains an immutable MIT upstream package and a pnpm-managed patch declaring trusted coordinator presets without treating actual subagents as root conversations.
 
 ## Tests
 
@@ -678,9 +675,7 @@ Ticket execution cwd; memory scopes continue to use native cwd/project identity.
 | `tests/draft.spec.ts`, `tests/prompt-config.spec.ts`, `tests/markdown.spec.ts`, `tests/marks.spec.ts` | Draft states, merges and the save bar's line; the prompt configuration by section and the line diff; plain-text linkification and its safety; the mark of every state the views classify |
 | `tests/locales.spec.ts`, `tests/styles.spec.ts` | The copy in both languages, the stylesheet |
 | `tests/class-docs.spec.ts` | Every class in `src` has a JSDoc block before it |
-| `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
-
-`tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; and `async.ts`.
+| `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module, test, Source kind and Effect kind |
 | `tests/timed-followups.spec.ts` | Durable scheduling, retries, attention and stop |
 | `tests/platform-integration.spec.ts` | Worker, timed pass, human answer and personal-only deployment integration |
 | `tests/management.spec.ts` | Priority, deadline and pause persistence |
@@ -689,6 +684,9 @@ Ticket execution cwd; memory scopes continue to use native cwd/project identity.
 | `tests/executor-router.spec.ts` | Cross-executor routing and shared capacity |
 | `tests/executor-controls.spec.ts` | Per-ticket pause across DSH retries and preparation, native preparation shell, and DSH-only priority dispatch |
 | `tests/dsh-retry-generation.spec.ts` | Assignment-generation fences for DSH recovery failures, queued agent errors and host shutdown |
+| `tests/test_activate_release.py`, `tests/test_profile_install.py`, `tests/test_memory_adapter.py`, `tests/test_workbench_setup.py`, `tests/test_install.py`, `tests/test_mail_calendar_digest.py` | Immutable release activation/rollback, profile bundle installation, memory patch verification, loopback workbench configuration, installer self-check and workspace digest helpers |
+
+`tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; and `async.ts`.
 
 
 ## Persistence
@@ -727,18 +725,18 @@ Read caches use bounded in-memory `TextCache` instances and are lost on restart.
 
 Nothing deletes old records yet, so these grow without bound: the `trigger`, `disposition` and `decision` rows; ended Tickets and their Threads; the outbox's receipts; and in `kv`, every saved settings revision and prompt version, the prompt revisions each Session worked under, and the Sources' records per Thread and per Issue or pull request.
 
-`SCHEMA_VERSION` only increases. A database of a newer version refuses to start; `src/app/migration.ts` upgrades a database of the pre-release schema 10 once, at start, and refuses an older one.
+`SCHEMA_VERSION` (currently `16`) only increases. A database of a newer version refuses to start; `src/app/migration.ts` upgrades databases from schema `10` (`OLDEST_SCHEMA`) through `16` at start, and refuses an older one.
 
 ## Model-facing interfaces
 
 ### Main Session tools
 
-The main Session has 14 application tools:
+The main Session registers 19 unconditional application tools (plus conditional `workbench`, `orchestrator_ticket_executor`, opt-in triage tools, and scoped `memory_*` tools when configured):
 
 | Purpose | Tools |
 | --- | --- |
-| Read and route | `orchestrator_read`, `orchestrator_route` |
-| Manage Tickets | `orchestrator_ticket_retry`, `orchestrator_ticket_request_status`, `orchestrator_ticket_note` |
+| Read, IM window and lines | `orchestrator_read`, `orchestrator_im_read`, `orchestrator_route`, `orchestrator_line` |
+| Manage Tickets and follow-ups | `orchestrator_ticket_retry`, `orchestrator_ticket_request_status`, `orchestrator_ticket_note`, `orchestrator_ticket_manage`, `orchestrator_ticket_followup`, `orchestrator_followup_fire` |
 | Re-evaluate | `orchestrator_trigger_requeue` |
 | Assess proactive work | `orchestrator_eval`, `orchestrator_eval_read`, `orchestrator_eval_decide` |
 | Communicate and unsubscribe | `orchestrator_reply`, `orchestrator_thread_unsubscribe` |
@@ -748,7 +746,7 @@ The main Session has 14 application tools:
 
 Settings saves select `policy`, `eval`, `executor`, `pause`, or `source`; the last also names its Source id. A prompt save with `preview: true` composes text without saving.
 
-The main Session also has DeepSeek Harness's `skill`, `bash`, `read`, `read_image`, `job_output`, `job_list` and `job_kill`. Avoiding code reads is a prompt rule, not a tool restriction.
+The main Session also has DeepSeek Harness's `skill`, `bash` (or `pwsh` on Windows), `read`, `read_image`, `job_output`, `job_list` and `job_kill`. Avoiding code reads is a prompt rule, not a tool restriction.
 
 ### Presets and wait limits
 
@@ -760,20 +758,21 @@ Existing main Sessions on `standard` also need explicit timeouts for foreground 
 
 ### Executor tools
 
-Each Executor has six application tools:
+Each Executor registers 10 unconditional application tools (plus `orchestrator_stage` on Codex and scoped `memory_*` tools when installed):
 
 | Tool | Purpose |
 | --- | --- |
-| `orchestrator_read` | Read resources available to its own Ticket |
+| `orchestrator_read`, `orchestrator_im_read` | Read resources available to its own Ticket and bounded IM conversation windows |
 | `orchestrator_ack` | Acknowledge a request |
-| `orchestrator_report` | Report progress or an outcome, binding a pull request under the pull-request rules |
+| `orchestrator_report`, `orchestrator_plan` | Report progress or an outcome, binding a pull request under the pull-request rules, or update the structured task plan |
+| `orchestrator_followup`, `orchestrator_followup_cancel` | Schedule or cancel an idempotent timed Ticket check |
 | `orchestrator_thread_unrelated` | Drop an unrelated attached Thread, hand back its owned follow-ups and tell the main Session why |
 | `orchestrator_thread_follow` | Subscribe to a related Thread for context and tell the main Session |
 | `orchestrator_trigger_handback` | Hand back a message once, with a reason carried by its candidate |
 
 A hand-back returns `queued: false` if another Ticket still owns the message, or this Ticket never owned it. For example, a bot message went to Eval independently.
 
-The worker preset is defined in `cordis.patch.yml` and selected through `WORKER_PRESET`. `WORK_TOOLS` in `src/app/sessions.ts` retains available file, search, shell, job, web, skill, todo and subagent tools. Workers do not receive tools for asking or presenting to a person, changing the profile, scheduling work outside worker slots, starting or messaging other Sessions, or editing external documents. Tool calls are refused after the Ticket ends.
+The worker preset is defined in `cordis.patch.yml` and selected through `WORKER_PRESET`. Root ticket workers receive `TICKET_WORK_TOOLS` in `src/app/sessions.ts`, which adds DeepSeek Harness's native Timeline tools (`timeline_tree`, `timeline_tasks`, `timeline_pull`, `timeline_read`, `timeline_reply`) on top of `WORK_TOOLS` (file, search, shell, job, web, skill, todo and subagent tools); child subagents keep `WORK_TOOLS`. Workers do not receive tools for asking or presenting to a person, changing the profile, scheduling work outside worker slots, starting or messaging other root Sessions, or editing external documents. Tool calls are refused after the Ticket ends.
 
 ### Result shapes and assessment context
 
@@ -958,7 +957,7 @@ Retirement changes only native reminder targets through catalog/edit with revisi
 
 The native input dock follows a new Main only if the mounted view was current and its native editor is empty/plain with no attachments, active reply editor or turn-tail reply draft/submission. Pending navigation is cancelled when editing resumes. Drafts remain under the native input owner. The dock holds a two-minute transient view lease, renewed every 15 seconds without editor contents; retirement also permits a 30-second startup reconnection window. An open old native view delays archive because DSH clears the selected page on archive. It does not block later rotations or other segments' retirement; the existing parent handoff payload remains the next-rotation barrier until durable consumption is confirmed. Independent retirement effects retry separately. Once the view leaves, the lease is released; stale leases expire. A deliberate historical visit stays historical. No custom message editor or DOM draft copy is introduced.
 
-Schema 15 protects these transition, forwarding and retirement effects from older readers that have no handlers for them. The 14-to-15 migration changes the guard only and preserves prior business records and receipts. Do not lower the schema marker or run a 0.7.2 binary on the new state. Rollback must inspect post-upgrade work and use a matching prior backup; source rollback alone is insufficient.
+Schema 15 protects these transition, forwarding and retirement effects from older readers that have no handlers for them; Schema 16 further fences native Host Schedule-owned business waits (`followupSchedule`, `followupFire`, `followupCleanup`, `followupRestore`) so older local-timer binaries cannot fire them twice. Startup migrations advance only the guard while preserving prior business records and receipts. Do not lower the schema marker or run an older binary on a Schema 16 database. Rollback must inspect post-upgrade work and use a matching prior backup; source rollback alone is insufficient.
 
 
 Original-owner delegation uses the latest exact owner quote and the native turn boundary. A worker/report input arriving later in the same turn adds evidence without invalidating that original owner instruction. A new background turn cannot reuse a preceding turn's owner authority, including when its input is a snapshot. Refusals identify the owner/input sequence, timestamp and source kind without copying private message text. Workbench status lists delegation receipts, not every discussion message.

@@ -354,8 +354,10 @@ export class ProductionTriage {
         this.host.effects.cancel('triageDeadline', id)
         return
       }
-      try { this.validate(id, batch.generation) } catch {
-        batch.state = 'blocked'; batch.problem = 'Production source, configuration or ownership changed; explicit retry required'
+      try { this.validate(id, batch.generation) } catch (error) {
+        if (error instanceof Later) throw error
+        const reason = error instanceof Error ? error.message.slice(0, 200) : 'validation failed'
+        batch.state = 'blocked'; batch.problem = `Production source, configuration or ownership changed (${reason}); explicit retry required`
       }
       if (batch.pausedAt && batch.deadline) {
         batch.deadline = new Date(Date.parse(batch.deadline) + Date.parse(now) - Date.parse(batch.pausedAt)).toISOString()
