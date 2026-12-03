@@ -728,3 +728,84 @@ it('preserves validation root cause on blocked batches and rethrows Later withou
   expect(blocked.state).toBe('blocked')
   expect(blocked.problem).toContain('Prompt revision changed')
 })
+
+it('holds awaiting production batches and sealed automatic groups while an enabled Source plugin finishes registering on startup', async () => {
+  const delayedKind = {
+    kind: 'delayed-im', title: { en: 'IM', zh: 'IM' }, description: { en: 'IM', zh: 'IM' }, schema: z.object({}), fields: [], health: [],
+    scope: () => ({ listened: true as const, observed: true }),
+    imEvidence: (trigger: Trigger) => ({ provider: 'im', account: 'owner', conversation: String(trigger.meta.chat ?? 'chat'), message: trigger.id, version: '1', partial: false }),
+    imContext: async (_commands: unknown, request: { start: string; end: string; anchor: { message: string }; anchorText: string }) => ({
+      provider: 'im', account: 'owner', conversation: String(request.anchor.message.startsWith('startup-auto') ? 'chat-b' : 'chat-a'), start: request.start, end: request.end,
+      consistency: 'live_paginated' as const, gaps: [], messages: [{ id: request.anchor.message, text: request.anchorText, version: '1', createdAt: request.start }],
+    }),
+  }
+  const { copyFileSync, mkdtempSync, rmSync } = await import('node:fs')
+  const savedDir = mkdtempSync(join(tmpdir(), 'startup-barrier-seed-'))
+  const snapshotFile = join(savedDir, 'snapshot.sqlite')
+  const first = await startRuntime(undefined, { triageHandoff: true, triageProduction: true, triageAutomatic: true })
+  let batchId = ''
+  try {
+    first.runtime.sources.register(delayedKind)
+    const settings = first.runtime.store.settings()
+    first.runtime.store.saveSettings({
+      ...settings,
+      sources: { ...settings.sources, 'delayed-im': { enabled: true, config: {} } },
+      policy: { ...settings.policy, sources: { ...settings.policy.sources, 'delayed-im': { allowed: [{ id: 'sender' }] } } },
+    })
+    first.runtime.engine.receive({ id: 'startup-prod', source: 'delayed-im', threads: [{ source: 'delayed-im', id: 'chat-a' }],
+      actor: { source: 'delayed-im', id: 'sender' }, human: true, text: 'awaiting before restart', at: now, meta: { chat: 'chat-a' } })
+    first.runtime.triageHandoffs.adopt('startup-prod-owner', ['startup-prod'], first.runtime.triageHandoffs.preview(['startup-prod']).fingerprint)
+    const [created] = first.runtime.productionTriage.start('startup-prod-owner', 1, { start: '2026-11-10T00:00:00Z', end: '2026-11-11T00:00:00Z' })
+    batchId = created!.id
+    await first.runtime.idle()
+    expect(first.runtime.productionTriage.read(batchId).state).toBe('awaiting')
+
+    // Also leave a sealed automatic accumulation group in SQLite so startup recovery sees it before delayed-im registers.
+    await first.runtime.settings.pause(true, 'tool')
+    for (let index = 0; index < 8; index++) {
+      first.runtime.receive({ id: `startup-auto-${index}`, source: 'delayed-im', threads: [{ source: 'delayed-im', id: 'chat-b' }],
+        actor: { source: 'delayed-im', id: 'sender' }, human: true, text: `passive-${index}`, at: now, meta: { chat: 'chat-b' } })
+    }
+    const pausedSettings = first.runtime.store.settings()
+    first.runtime.store.saveSettings({ ...pausedSettings, paused: false })
+    first.runtime.store.db.prepare('VACUUM INTO ?').run(snapshotFile)
+  } finally {
+    await first.stop()
+  }
+
+  const countByState = (runtime: typeof first.runtime, state: string) =>
+    Number(runtime.automaticTriage.status().groups.find(row => String(row.state) === state)?.groups ?? 0)
+  const second = await startRuntime(seeded => {
+    const validSources = seeded.settings().sources
+    seeded.close()
+    copyFileSync(snapshotFile, seeded.path)
+    const reopened = new Store(seeded.path)
+    const restored = reopened.settings()
+    reopened.saveSettings({ ...restored, sources: { ...restored.sources, ...validSources } })
+    reopened.close()
+    seeded.close = () => {}
+  }, { triageHandoff: true, triageProduction: true, triageAutomatic: true, sourceRegistrationGraceMs: 5_000 })
+  try {
+    // Before `delayed-im` registers on the restarted Runtime, neither awaiting production batch nor sealed automatic group is blocked.
+    expect(second.runtime.sources.kind('delayed-im')).toBeUndefined()
+    expect(second.runtime.store.get<ProductionBatch>(`triage-production:${batchId}`)!.state).toBe('awaiting')
+    expect(countByState(second.runtime, 'blocked')).toBe(0)
+    expect(countByState(second.runtime, 'sealed')).toBe(1)
+
+    // Restore the policy part that startRuntime's fixture setup overwrote, then register delayed-im and verify automatic resume.
+    const currentSettings = second.runtime.store.settings()
+    second.runtime.store.saveSettings({
+      ...currentSettings,
+      policy: { ...currentSettings.policy, sources: { ...currentSettings.policy.sources, 'delayed-im': { allowed: [{ id: 'sender' }] } } },
+    })
+    second.runtime.sources.register(delayedKind)
+    await new Promise(resolve => setTimeout(resolve, 25))
+    await second.runtime.idle()
+    expect(second.runtime.productionTriage.read(batchId).state).toBe('awaiting')
+    expect(countByState(second.runtime, 'blocked')).toBe(0)
+    expect(countByState(second.runtime, 'transferred')).toBe(1)
+  } finally {
+    await second.stop()
+    rmSync(savedDir, { recursive: true, force: true })
+  }
+})

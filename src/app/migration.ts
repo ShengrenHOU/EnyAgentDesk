@@ -17,8 +17,8 @@ import type { SettingsVersion, Store } from './store.ts'
 import { Versions } from './versions.ts'
 import { KV, type Key } from '../kv.ts'
 
-/** Schema16 fences readers that would fire retained native-owned business waits using the old local timer. */
-export const SCHEMA_VERSION = 16
+/** Schema17 adds generated kv indexes for matter membership, matter events, and unresolved production batches. */
+export const SCHEMA_VERSION = 17
 /** The oldest database schema version this build can open and migrate directly. */
 export const OLDEST_SCHEMA = 10
 /** Returns an error message explaining why `version` cannot be opened: older schemas need a new state directory. */

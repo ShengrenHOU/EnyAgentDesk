@@ -32,6 +32,7 @@ export interface SessionsHost {
   readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
+  readonly delivery?: AgentDelivery
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
   readonly health: HealthEntry
   readonly masterId: string
@@ -113,6 +114,8 @@ function noWait({ name, arguments: input }: { name: string; arguments: unknown }
 export class Sessions {
   private readonly productionAgents = new Map<string, { notice: AssessmentNotice; handle: Promise<AgentHandle & { resumed: boolean }>; binding: SessionBinding; waking?: Promise<void> }>()
   private readonly agentDelivery: AgentDelivery
+  private readonly releaseDelivery?: () => void
+  private readonly listeners: (() => void)[] = []
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
@@ -120,7 +123,11 @@ export class Sessions {
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
     this.ctx = host.context
-    this.agentDelivery = new AgentDelivery(host.context)
+    if (host.delivery) this.agentDelivery = host.delivery
+    else {
+      const acquired = AgentDelivery.acquire(host.context)
+      this.agentDelivery = acquired.delivery; this.releaseDelivery = acquired.release
+    }
     // Deliver relays and notices to the main Session in the order they were queued. A relay must also
     // wake a main Session that has no turn running; a steer would wait for a running turn's next step.
     host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'queue'), { ordered: true })
@@ -129,7 +136,7 @@ export class Sessions {
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
   install(): void {
     const ctx = this.ctx
-    ctx.on('agent/pre-step', async (payload, next) => {
+    this.listeners.push(ctx.on('agent/pre-step', async (payload, next) => {
       const decision = await next()
       if (decision.kind !== 'enter') return decision
       const production = this.productionAgents.get(payload.agent.id)
@@ -140,22 +147,22 @@ export class Sessions {
         return !notice || (notice.kind !== 'im_production_judgment' && !this.host.assessmentsPaused?.() && this.host.assessmentCurrent?.(notice) !== false)
       })
       return decision.messages.length && !messages.length ? { kind: 'reject' } : { ...decision, messages }
-    })
-    ctx.on('agent/disposed', ({ agent }) => {
+    }))
+    this.listeners.push(ctx.on('agent/disposed', ({ agent }) => {
       this.release(agent)
       this.retryHealth.clear(agent.id); this.updateModelHealth()
-    })
-    ctx.on('session/event', (session, event) => {
+    }))
+    this.listeners.push(ctx.on('session/event', (session, event) => {
       const agent = ctx.agents.get(session.id)
       const binding = agent && agent.session === session ? this.bindings.get(agent) : undefined
       if (!agent || !binding || binding.subagent) return
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
-    })
-    ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
+    }))
+    this.listeners.push(ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined }))
     // Opening a Session in DSH's Web UI before its first turn may select the default preset for it: select ours again. After
     // its first turn DSH refuses any selection, which leaves it as it is.
-    ctx.inject(['agentPresets'], child => {
+    const presetFiber = ctx.inject(['agentPresets'], child => {
       child.on('agent-preset/selected', (sessionId, preset) => {
         const ticketId = ticketOfSession(sessionId), agent = ctx.agents.get(sessionId as SessionId)
         const ours = sessionId === this.host.masterId ? ROUTER_PRESET : ticketId && this.host.store.tickets.get(ticketId) ? WORKER_PRESET : undefined
@@ -164,9 +171,10 @@ export class Sessions {
         presets.select(agent, ours).catch(() => {})
       })
     })
-    ctx.on('agent/status', ({ agent, status }) => {
+    this.listeners.push(() => { void presetFiber.dispose() })
+    this.listeners.push(ctx.on('agent/status', ({ agent, status }) => {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth(); this.pruneAssessments() }
-    })
+    }))
   }
   /** Resolves or creates session `id`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
@@ -540,8 +548,10 @@ export class Sessions {
   }
   /** Releases prompt sections, skills, and tools registered by `Sessions` across all decorated agents. */
   async dispose(): Promise<void> {
+    for (const stop of this.listeners.splice(0)) stop()
     await Promise.allSettled([...this.productionAgents.values()].map(async entry => (await entry.handle).dispose()))
     this.productionAgents.clear()
     for (const agent of [...this.bindings.keys()]) this.release(agent)
+    this.releaseDelivery?.()
   }
 }

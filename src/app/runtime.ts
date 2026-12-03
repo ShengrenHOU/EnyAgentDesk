@@ -34,7 +34,8 @@ import { triageHandoffTools } from './tools/triage-handoffs.ts'
 import { triageTools } from './tools/triage.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV, type WorkerDiscussionConclusion } from '../kv.ts'
-import { inspectSession } from '../infra/session-inspection.ts'
+import { AgentDelivery } from '../infra/delivery.ts'
+import { eventIndexAtSeq, inspectSession } from '../infra/session-inspection.ts'
 import { Store } from './store.ts'
 import { migrateGithubIdentity } from './github-migration.ts'
 import { evalsHealth } from './views/overview.ts'
@@ -109,10 +110,12 @@ export class Runtime extends Service implements SourceHost {
   private readonly sourceLinks = new TextCache(200_000)
   private readonly stopped = new AbortController()
   private readonly disposers: (() => void)[] = []
+  private readonly releaseDelivery: () => void
   private readonly sourceRuns = new Set<Promise<unknown>>()
   private releaseLock?: () => Promise<void>
   private closingFlag = false
   private stopping?: Promise<void>
+  private registrationDeadline = 0
   private readonly sourceDeps: SourceContextDeps
   private readonly toolHost: MainToolsHost & ExecutorToolsHost
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
@@ -143,10 +146,21 @@ export class Runtime extends Service implements SourceHost {
       const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
       const board = this.board
       const effects = this.effects = new Effects(store, board)
+      this.registrationDeadline = Date.now() + (machine.sourceRegistrationGraceMs ?? 15_000)
       const sources = this.sources = new SourceRegistry(() => store.settings(), board, kind => {
-        // Sync source member lists once startup completes when a source plugin loads dynamically.
-        if (kind.policy?.sync) void this.ready?.then(() => this.settings.syncable().includes(kind.kind) ? this.settings.sync(kind.kind) : undefined)
-          .catch(() => { /* sync() records its failure in health. */ })
+        // Sync source member lists and resume held startup triage/evaluation once initialization settles.
+        void this.ready?.then(async () => {
+          if (this.closing()) return
+          if (kind.policy?.sync && this.settings.syncable().includes(kind.kind)) {
+            await this.settings.sync(kind.kind).catch(() => { /* sync() records its failure in health. */ })
+          }
+          if (this.closing()) return
+          this.productionTriage.resume()
+          this.automaticTriage.resume()
+          this.followups.resume()
+          this.effects.kick()
+          this.passes.request()
+        })
         return () => {}
       })
       this.triage = new ShadowTriage({ store, evidence: trigger => sources.imEvidence(trigger),
@@ -159,7 +173,11 @@ export class Runtime extends Service implements SourceHost {
         get matters() { return runtime.productionTriage?.matters },
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
-      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), get masterId() { return runtime.masterId },
+      const sharedDelivery = AgentDelivery.acquire(ctx)
+      this.releaseDelivery = sharedDelivery.release
+      let releaseDeliveryOnFailure = true
+      using deliveryOnFailure = { [Symbol.dispose]() { if (releaseDeliveryOnFailure) sharedDelivery.release() } }
+      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, delivery: sharedDelivery.delivery, health: board.claim('models'), get masterId() { return runtime.masterId },
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         assessmentsPaused: () => this.paused(),
@@ -193,7 +211,7 @@ export class Runtime extends Service implements SourceHost {
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
-      const engine = this.engine = new Engine({ repo: store, externalAssessments: () => this.productionTriage?.activeCount() ?? 0, deferEvaluation: trigger => this.automaticTriage?.defer(trigger) ?? false, scope: sources, policy, assessor, executor,
+      const engine = this.engine = new Engine({ repo: store, externalAssessments: () => this.productionTriage?.activeCount() ?? 0, deferEvaluation: trigger => this.sourcePending(trigger.source) || (this.automaticTriage?.defer(trigger) ?? false), scope: sources, policy, assessor, executor,
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
           store.afterCommit(() => this.viewEvents.publish())
           store.afterCommit(() => effects.kick())
@@ -231,14 +249,14 @@ export class Runtime extends Service implements SourceHost {
       const followups = this.followups = new Followups({ store, engine, effects, paused: () => this.paused(),
         get masterId() { return runtime.masterId }, schedule: () => followupSchedule(ctx.get('schedule') as HostSchedule | undefined),
         authorized: ticket => policy().revalidate(ticket.mandate) })
-      this.mainSessions = new MainSessions({ context: ctx, store, effects, sessions, cwd: machine.stateDir, lifetime: this.lifetime,
+      this.mainSessions = new MainSessions({ context: ctx, store, effects, sessions, delivery: sharedDelivery.delivery, cwd: machine.stateDir, lifetime: this.lifetime,
         paused: () => this.paused() })
       this.triageHandoffs = new TriageHandoffs({ store, engine, evidence: trigger => sources.imEvidence(trigger),
         policyVersion: () => policy().version, enabled: () => !!machine.triageHandoff })
       this.productionTriage = new ProductionTriage({ store, engine, handoffs: this.triageHandoffs, effects,
         capacityChanged: () => { this.automaticTriage?.requestDispatch(); this.passes?.request() },
         header: trigger => sources.imHeader(trigger),
-        evidence: trigger => sources.imEvidence(trigger), context: trigger => sources.imContext(trigger, commands),
+        evidence: trigger => sources.imEvidence(trigger), sourcePending: source => this.sourcePending(source), context: trigger => sources.imContext(trigger, commands),
         enabled: () => !!machine.triageProduction, automaticEnabled: () => !!machine.triageAutomatic, paused: () => this.paused(), policy: () => policy().version,
         prompt: () => String(prompts.current().revision),
         timeoutMs: () => policy().evalTimeoutMs, prune: () => sessions.pruneAssessments(),
@@ -255,7 +273,7 @@ export class Runtime extends Service implements SourceHost {
             ].join(' ') }))
         } })
       this.automaticTriage = new AutomaticTriage({ store, engine, effects, handoffs: this.triageHandoffs, production: this.productionTriage,
-        evidence: trigger => sources.imEvidence(trigger), enabled: () => !!machine.triageAutomatic,
+        evidence: trigger => sources.imEvidence(trigger), sourcePending: source => this.sourcePending(source), enabled: () => !!machine.triageAutomatic,
         historical: () => !!machine.triageHistorical, paused: () => this.paused(), policy: () => policy().version, prompt: () => String(prompts.current().revision) })
       // Bind tickets created by an earlier version to the executor that owned them before any work is dispatched.
       if (this.executor instanceof ExecutorRouter) this.executor.migrateLegacyBindings()
@@ -291,6 +309,7 @@ export class Runtime extends Service implements SourceHost {
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.ready = this.initialize()
+      releaseDeliveryOnFailure = false
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
       try { opened?.close() } finally { release() }
@@ -317,10 +336,18 @@ export class Runtime extends Service implements SourceHost {
     const ticketId = ticketOfSession(sessionId)
     if (!ticketId || !this.store.tickets.get(ticketId)) throw new Error('Select the original Ticket Session')
     const inspection = await inspectSession(this.ctx.sessionQuery, sessionId, signal)
-    const reply = inspection.events.find(event => event.seq === throughSeq && event.type === 'assistant/message')
-    if (inspection.meta.id !== sessionId || inspection.meta.origin === 'subagent' || reply?.type !== 'assistant/message'
-      || !inspection.events.some(event => event.type === 'turn/end' && event.data.turn === reply.data.turn
-        && event.seq > throughSeq && event.data.reason.kind === 'completed')) {
+    const replyIndex = eventIndexAtSeq(inspection.events, throughSeq)
+    const reply = replyIndex >= 0 ? inspection.events[replyIndex] : undefined
+    let turnCompleted = false
+    if (reply?.type === 'assistant/message') {
+      for (let index = replyIndex + 1; index < inspection.events.length; index++) {
+        const event = inspection.events[index]!
+        if (event.type === 'turn/end' && event.data.turn === reply.data.turn && event.seq > throughSeq && event.data.reason.kind === 'completed') {
+          turnCompleted = true; break
+        }
+      }
+    }
+    if (inspection.meta.id !== sessionId || inspection.meta.origin === 'subagent' || reply?.type !== 'assistant/message' || !turnCompleted) {
       throw new Error('The selected assistant reply is unavailable in this Ticket Session')
     }
     signal.throwIfAborted()
@@ -400,6 +427,11 @@ export class Runtime extends Service implements SourceHost {
   pump(): Promise<void> { return this.passes.pump() }
   sendReplies(): Promise<void> { return this.outbox.sent() }
   private closing(): boolean { return this.closingFlag }
+  /** Hold configured enabled Sources briefly during startup while sibling Cordis plugins finish registering their SourceKind. */
+  private sourcePending(source: string): boolean {
+    return !this.closing() && Date.now() < this.registrationDeadline
+      && this.store.settings().sources[source]?.enabled === true && !this.sources.kind(source)
+  }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
   private async initialize(): Promise<void> {
@@ -434,6 +466,19 @@ export class Runtime extends Service implements SourceHost {
     }
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
+    const graceMs = this.machine.sourceRegistrationGraceMs ?? 15_000
+    this.registrationDeadline = Date.now() + graceMs
+    if (graceMs > 0 && Object.entries(this.store.settings().sources).some(([id, entry]) => entry.enabled && !this.sources.kind(id))) {
+      const registrationTimer = setTimeout(() => {
+        if (this.closing()) return
+        this.productionTriage.maintain()
+        this.automaticTriage.resume()
+        this.effects.kick()
+        this.passes.request()
+      }, graceMs + 10)
+      registrationTimer.unref()
+      this.disposers.push(() => { clearTimeout(registrationTimer) })
+    }
     this.productionTriage.resume()
     this.automaticTriage.resume()
     this.followups.resume()
@@ -480,6 +525,7 @@ export class Runtime extends Service implements SourceHost {
       await this.mainSessions.dispose()
       await this.sessions.dispose()
       for (const dispose of this.disposers.reverse()) await dispose()
+      this.releaseDelivery()
       await this.ctx.sessionPersistence.flush()
     } finally {
       // Close the database before releasing the directory lock so another process cannot open the database mid-write; a compromised lock may already be released.

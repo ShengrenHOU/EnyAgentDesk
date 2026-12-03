@@ -9,11 +9,11 @@ import { feishuRef } from '../sources/feishu.ts'
 import { feishuTriggerId } from '../sources/feishu-trigger.ts'
 import { WORKBENCH, workbenchKind, type WorkbenchConfig } from '../sources/workbench.ts'
 import { discussionWindow, ownerDiscussion } from '../sources/workbench-session.ts'
-import { inspectSession } from '../infra/session-inspection.ts'
+import { eventIndexAtSeq, inspectSession } from '../infra/session-inspection.ts'
 import { ASSIGNMENTS, INPUTS, assignmentLine, decisionCard, decisionDetails, inputLine, newestPage, preview, reportHistory, textPage, threadCard, ticketCard,
   ticketDetails, triggerCard, type TicketThread } from './cards.ts'
 import { threadTitle } from './views/records.ts'
-import { transcriptEntry } from './context.ts'
+import { transcriptEntry, transcriptSummary } from './context.ts'
 import { builtInParts, defaultPrompts } from './prompts.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Commands } from '../infra/commands.ts'
@@ -133,12 +133,12 @@ async function sourcePage(read: Read, source: string, fetch: () => Promise<unkno
 const THREAD_DECISIONS = 5
 const triggerLine = (trigger: Trigger) => ({ trigger_id: trigger.id, actor: trigger.actor.id, human: trigger.human, at: trigger.at,
   preview: preview(trigger.text), chars: trigger.text.length, read: `trigger/${trigger.id}` })
-async function transcript(host: ResourceHost, ticketId: string) {
+async function transcript(host: ResourceHost, ticketId: string, signal?: AbortSignal) {
   const executor = host.store.tickets.get(ticketId)?.execution?.executor
   if (executor === 'codex' || executor !== 'dsh' && host.store.get(KV.codex.binding(ticketId))) {
     throw new Error(`Codex transcript browsing is not supported here. Read ticket/${ticketId}/result or ticket/${ticketId}/assignments for the persisted work reports.`)
   }
-  return (await inspectSession(host.context.sessionQuery, workerSessionId(ticketId))).events
+  return (await inspectSession(host.context.sessionQuery, workerSessionId(ticketId), signal)).events
 }
 
 const ROUTES: readonly Route[] = [
@@ -184,17 +184,23 @@ const ROUTES: readonly Route[] = [
     ownerDiscussion(inspection, id)
     if (seq !== undefined) {
       if (!/^\d+$/.test(seq)) throw new Error('Invalid history sequence')
-      const event = inspection.events.find(event => event.seq === Number(seq)), entry = event && transcriptEntry(event)
+      const index = eventIndexAtSeq(inspection.events, Number(seq))
+      const event = index >= 0 ? inspection.events[index] : undefined, entry = event && transcriptEntry(event)
       if (!entry) throw new Error('Unknown history entry')
       return text(read, JSON.stringify({ sessionId: id, seq: event!.seq, at: new Date(event!.time).toISOString(), ...entry }))
     }
-    const events = inspection.events.filter(event => ['user/message', 'assistant/message', 'tool/result'].includes(event.type))
-    return list(read, (offset, count) => offset >= events.length ? [] : events.slice(Math.max(0, events.length - offset - count), events.length - offset).reverse().map(event => {
-      const entry = transcriptEntry(event)!
-      return { seq: event.seq, at: new Date(event.time).toISOString(), type: event.type,
-        preview: entry.message.content.map(block => block.type === 'text' ? block.text : `[${block.type}]`).join(' ').slice(0, 160),
-        read: `conversation/history/${id}/${event.seq}` }
-    }))
+    return list(read, (offset, count) => {
+      const items: { seq: number; at: string; type: string; preview: string; read: string }[] = []
+      let seen = 0
+      for (let index = inspection.events.length - 1; index >= 0 && items.length < count; index--) {
+        const event = inspection.events[index]!, summary = transcriptSummary(event, 160)
+        if (!summary) continue
+        if (seen++ < offset) continue
+        items.push({ seq: event.seq, at: new Date(event.time).toISOString(), type: summary.type,
+          preview: summary.preview, read: `conversation/history/${id}/${event.seq}` })
+      }
+      return items
+    })
   }],
   ['thread/', read => {
     const { host, rest, ticketId } = read
@@ -417,7 +423,7 @@ const ROUTES: readonly Route[] = [
       if (message === undefined) throw new Error('Unknown ticket input')
       body = message
     } else if (section === 'message' && part && /^\d+$/.test(part)) {
-      const event = (await transcript(host, id))[Number(part)]
+      const event = (await transcript(host, id, signal))[Number(part)]
       const entry = event && transcriptEntry(event)
       if (!entry) throw new Error('Unknown transcript entry')
       body = JSON.stringify(entry)
@@ -431,12 +437,19 @@ const ROUTES: readonly Route[] = [
     else if (section === 'assignment') body = ticket.execution?.assignment ?? ''
     else if (section === 'result') body = latestReport(ticket)?.summary ?? ''
     else if (section === 'transcript') {
-      body = (await transcript(host, id)).flatMap((event, index) => {
-        const entry = transcriptEntry(event)
-        const said = entry?.message.content.map(block => block.type === 'text' ? block.text : `[${block.type}]`).join(' ') ?? ''
-        return entry ? [{ type: entry.type, preview: preview(said).slice(0, 80), chars: JSON.stringify(entry).length,
-          read: `ticket/${id}/message/${index}` }] : []
-      }).reverse().map(event => JSON.stringify(event)).join('\n')
+      const events = await transcript(host, id, signal)
+      const cacheKey = `${read.sessionId}:${read.resource}:${events.length}:${events.at(-1)?.seq ?? -1}`
+      const cached = host.pages.get(cacheKey)
+      if (cached !== undefined) body = cached
+      else {
+        const lines: string[] = []
+        for (let index = events.length - 1; index >= 0; index--) {
+          const summary = transcriptSummary(events[index]!, 80)
+          if (summary) lines.push(JSON.stringify({ ...summary, read: `ticket/${id}/message/${index}` }))
+        }
+        body = lines.join('\n')
+        host.pages.set(cacheKey, body)
+      }
     } else throw new Error('Unknown context resource')
     return text(read, body)
   }],

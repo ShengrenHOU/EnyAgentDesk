@@ -21,9 +21,9 @@ export const inject = ['orchestrator', 'connection', 'sessionController', 'sessi
 /** Register under DSH's authenticated owner-only API carrier instead of trusting a browser-provided identity. */
 export function apply(ctx: Context): void {
   const base = `${ctx.webServer.protocol}//127.0.0.1:${ctx.webServer.port}`
-  const delivery = new AgentDelivery(ctx)
+  const { delivery, release: releaseDelivery } = AgentDelivery.acquire(ctx)
   const stopped = new AbortController()
-  ctx.effect(() => () => stopped.abort())
+  ctx.effect(() => () => { stopped.abort(); releaseDelivery() })
   ctx.effect(() => ctx.orchestrator.sources.register(createWorkbenchKind(ctx.orchestrator.context(workbenchKind),
     (ticket, files, config) => publishWorkbenchFiles(base, ticket, files, config), async message => {
       const target = await ctx.sessionController.resolveAgent(message.channel.address.sessionId as SessionId)

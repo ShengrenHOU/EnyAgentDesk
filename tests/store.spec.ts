@@ -358,8 +358,28 @@ it('upgrades schema15 without changing retained native wait receipts or queued w
   store.db.prepare('INSERT INTO effect(kind,key,value,seq,due,since) VALUES (?,?,?,?,?,?)').run('launch', 'pending-assignment', '{"ticketId":"task","assignmentId":"pending-assignment"}', 1, 0, '2026-11-17T00:00:00Z')
   store.close()
   store = new Store(path)
-  expect(store.get('schema')).toBe(16)
+  expect(store.get('schema')).toBe(SCHEMA_VERSION)
   expect(store.get('followup-request:preservation')).toEqual(receipt)
   expect(store.db.prepare('SELECT key FROM effect').all()).toEqual([{ key: 'pending-assignment' }])
+  store.close()
+})
+
+it('caches parsed settings by revision without leaking caller mutations or rolled-back writes, and indexes matter kv columns', () => {
+  const path = join(directory, 'settings-cache-and-indexes.sqlite')
+  const store = new Store(path)
+  const first = store.settings()
+  first.paused = true
+  expect(store.settings().paused).toBe(false)
+  expect(() => store.atomic(() => {
+    store.saveSettings({ ...store.settings(), paused: true })
+    expect(store.settings().paused).toBe(true)
+    throw new Error('abort savepoint')
+  })).toThrow('abort savepoint')
+  expect(store.settings().paused).toBe(false)
+  store.saveSettings({ ...store.settings(), paused: true })
+  expect(store.settings().paused).toBe(true)
+
+  const plan = store.db.prepare('EXPLAIN QUERY PLAN SELECT value FROM kv WHERE matter_member_of IS NOT NULL AND matter_member_of = ?').all('m1')
+  expect(JSON.stringify(plan)).toContain('kv_matter_member_of')
   store.close()
 })

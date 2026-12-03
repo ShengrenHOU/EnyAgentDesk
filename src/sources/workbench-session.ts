@@ -4,7 +4,7 @@ import type { SessionQueryEngine } from '@deepseek-ai/dsh-session-query'
 import type { SessionInspection } from '@deepseek-ai/dsh-session-persistence'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { WorkbenchContextSchema, type WorkbenchContext } from './workbench.ts'
-import { inspectSession } from '../infra/session-inspection.ts'
+import { eventIndexAtSeq, inspectSession } from '../infra/session-inspection.ts'
 
 /** How far back the owner-conversation resource reads, and how many of its messages one page holds. */
 export const CONVERSATION_WINDOW_MS = 24 * 60 * 60 * 1000
@@ -57,14 +57,17 @@ function capture(event: OwnerMessage, store: AttachmentReads | undefined, remain
 export function discussionContext(inspection: DiscussionInspection, sessionId: string, throughSeq: number,
   store?: AttachmentReads): WorkbenchContext {
   ownerDiscussion(inspection, sessionId)
-  if (!Number.isSafeInteger(throughSeq) || throughSeq < 0 || !inspection.events.some(event => event.seq === throughSeq)) {
+  const boundaryIndex = eventIndexAtSeq(inspection.events, throughSeq)
+  if (boundaryIndex < 0) {
     throw new Error('The selected discussion boundary is unavailable')
   }
   const messages: WorkbenchContext['messages'] = []
   const attachments = new Map<string, WorkbenchContext['attachments'][number]>()
   let partial = false, remaining = TEXT_BUDGET
+  const startIndex = boundaryIndex + 1 === inspection.events.length || inspection.events[boundaryIndex + 1]!.seq > throughSeq
+    ? boundaryIndex : inspection.events.length - 1
   // Start at the latest selected evidence so the user's most recent corrections survive the bounded capture.
-  for (let index = inspection.events.length - 1; index >= 0; index--) {
+  for (let index = startIndex; index >= 0; index--) {
     const event = inspection.events[index]!
     if (event.seq > throughSeq) continue
     if (event.type !== 'user/message' && event.type !== 'assistant/message') continue

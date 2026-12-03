@@ -9,7 +9,7 @@ import type { Store } from './store.ts'
 import type { TriageHandoffs } from './triage-handoffs.ts'
 import type { ProductionTriage } from './production-triage.ts'
 import { imScope, observeImEvidence } from './im-evidence-revisions.ts'
-import type { Effects } from './effects.ts'
+import { Later, type Effects } from './effects.ts'
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 export const AutomaticRecoverySchema = z.object({ owners: z.array(z.object({ owner: z.string().min(1), generation: z.number().int().positive() }).strict()).min(1).max(20), action: z.enum(['retry','release']) }).strict()
 type Lane = 'live' | 'historical'
@@ -28,6 +28,7 @@ interface Host {
   effects?: Pick<Effects, 'handle' | 'enqueue' | 'enqueueAt' | 'cancel'>
   store: Store; engine: Engine; handoffs: TriageHandoffs; production: ProductionTriage
   evidence(trigger: Trigger): (ImEvidence & { configuration: string }) | undefined
+  sourcePending?(source: string): boolean
   enabled(): boolean; historical(): boolean; paused(): boolean; policy(): string; prompt(): string; now?(): string
 }
 const PAGE = 32, MAX_INPUTS = 8, MAX_CHARS = 32_000, DEBOUNCE = 2000, MAX_WAIT = 10_000
@@ -36,12 +37,15 @@ export class AutomaticTriage {
   constructor(private readonly host: Host) {
     if (!host.engine.usesRepositories(host.store)) throw new Error('Automatic triage requires one Store')
     host.effects?.handle('automaticRecovery', async () => {
-      this.migrate()
+      const deferred = this.migrate()
       const scan = host.store.get(scanKey)
+      if (deferred) throw new Later('Source registration is pending')
       if (scan && scan.cursor < Math.max(scan.highwater, scan.nextHighwater ?? 0)) host.effects!.enqueue('automaticRecovery', 'history', {})
     }, { limit: () => host.enabled() && host.historical() && !host.paused() ? 1 : 0 })
-    host.effects?.handle('automaticDispatch', async () => { this.dispatch(); this.requestDispatch() },
-      { limit: () => host.enabled() && !host.paused() ? 1 : 0 })
+    host.effects?.handle('automaticDispatch', async () => {
+      if (this.dispatch() === 'deferred') throw new Later('Source registration is pending')
+      this.requestDispatch()
+    }, { limit: () => host.enabled() && !host.paused() ? 1 : 0 })
     // Capture a fixed epoch boundary before new source input; an unfinished epoch never moves on restart.
     if (host.enabled()) host.store.atomic(() => {
       const previous = host.store.get(scanKey), highwater = Number(host.store.db.prepare('SELECT COALESCE(MAX(rowid),0) AS n FROM trigger').get()!.n)
@@ -106,12 +110,20 @@ export class AutomaticTriage {
     const row = this.host.store.db.prepare('SELECT rowid FROM trigger WHERE id=?').get(trigger.id)
     return !!scan && !!row && Number(row.rowid) > scan.cursor && Number(row.rowid) <= Math.max(scan.highwater, scan.nextHighwater ?? 0) && this.host.handoffs.preview([trigger.id]).entries[0]?.eligible === true
   }
+  private sourcesPending(ids: readonly string[]): boolean {
+    return ids.some(id => {
+      const trigger = this.host.store.triggers.get(id)
+      return !!trigger && !!this.host.sourcePending?.(trigger.source)
+    })
+  }
   private capture(id: string, lane: Lane) {
     const { store, handoffs } = this.host
     if (store.get(claimed(id))) return 'previous_capture'
+    const candidate = store.triggers.get(id)
+    if (candidate && this.host.sourcePending?.(candidate.source)) return 'source_pending'
     const preview = handoffs.preview([id])
     if (!preview.entries[0]?.eligible) return preview.entries[0]?.reason ?? 'missing'
-    const trigger = store.triggers.get(id)!, evidence = this.host.evidence(trigger)!
+    const trigger = candidate!, evidence = this.host.evidence(trigger)!
     const scope = imScope(evidence), source = hash([evidence.provider, evidence.account]), now = this.now()
     const row = store.db.prepare("SELECT value FROM kv WHERE accumulation_state = 'open' AND value ->> '$.scope' = ? AND value ->> '$.lane' = ? ORDER BY rowid LIMIT 1").get(scope, lane)
     let group = row ? JSON.parse(String(row.value)) as Group : undefined
@@ -141,8 +153,9 @@ export class AutomaticTriage {
     return 'captured'
   }
   /** One bounded local page, no native/network/model reads and no whole-backlog transaction. */
-  private migrate() {
-    if (!this.host.historical()) return
+  private migrate(): boolean {
+    if (!this.host.historical()) return false
+    let deferred = false
     this.host.store.atomic(() => {
       const { store } = this.host, scan = store.get(scanKey)
       if (!scan) return
@@ -157,14 +170,18 @@ export class AutomaticTriage {
       let processed = 0
       for (const row of rows) {
         if (processed && performance.now() >= deadline) break
-        processed++
         const outcome = this.capture(String(row.id), 'historical')
+        if (outcome === 'source_pending') { deferred = true; break }
+        processed++
         scan.cursor = Number(row.rowid); scan.scanned++
         if (outcome === 'captured') scan.captured++; else scan.skipped[outcome] = (scan.skipped[outcome] ?? 0) + 1
       }
-      if ((rows.length < PAGE && processed === rows.length) || scan.cursor >= scan.highwater) { scan.cursor = scan.highwater; scan.completedAt = now; delete scan.nextSweep }
+      if (!deferred && ((rows.length < PAGE && processed === rows.length) || scan.cursor >= scan.highwater)) {
+        scan.cursor = scan.highwater; scan.completedAt = now; delete scan.nextSweep
+      }
       store.set(scanKey, scan)
     })
+    return deferred
   }
   /** Fair sealed accumulation dispatch, with at most one waiting production batch ahead of the active one. */
   maintain() {
@@ -172,8 +189,9 @@ export class AutomaticTriage {
     this.migrate()
     this.dispatch()
   }
-  private dispatch() {
+  private dispatch(): 'deferred' | void {
     if (!this.host.enabled() || this.host.paused()) return
+    let deferred = false
     this.host.store.atomic(() => {
       const { store, handoffs, production } = this.host
       if (store.db.prepare("SELECT 1 FROM kv WHERE production_state = 'queued' LIMIT 1").get()) return
@@ -189,6 +207,7 @@ export class AutomaticTriage {
       if (!row) return
       const group = JSON.parse(String(row.value)) as Group
       if (handoffs.read(group.owner).state === 'released') { group.state = 'released'; store.set(groups(group.owner), group); return }
+      if (this.sourcesPending(group.ids)) { deferred = true; return }
       if (!this.matchesSnapshot(group)) {
         group.state = 'blocked'; group.problem = 'Source, settings, policy or prompt changed; held evidence retained for explicit recovery'
         group.blockedAt = now
@@ -201,6 +220,7 @@ export class AutomaticTriage {
       store.set(turnKey, { lane: group.lane, sequence: turn.sequence + 1 })
       store.set(served(`source:${group.source}`), turn.sequence + 1); store.set(served(`conversation:${group.scope}`), turn.sequence + 1)
     })
+    if (deferred) return 'deferred'
   }
   private retryAvailable(group: Group, generation: number): boolean {
     const { store } = this.host
@@ -227,8 +247,8 @@ export class AutomaticTriage {
   status(after = 0) {
     if (!Number.isSafeInteger(after) || after < 0) throw new Error('Invalid intake cursor')
     const { store } = this.host
-    const rows = store.db.prepare("SELECT value ->> '$.state' AS state, COUNT(*) AS groups, SUM(json_array_length(value,'$.ids')) AS messages, MIN(value ->> '$.oldestAt') AS oldestAt FROM kv WHERE key LIKE 'automatic-triage-group:%' GROUP BY state").all()
-    const page = store.db.prepare("SELECT rowid,value FROM kv WHERE key LIKE 'automatic-triage-group:%' AND value ->> '$.state' IN ('open','sealed','blocked') AND rowid > ? ORDER BY rowid LIMIT 51").all(after)
+    const rows = store.db.prepare("SELECT value ->> '$.state' AS state, COUNT(*) AS groups, SUM(json_array_length(value,'$.ids')) AS messages, MIN(value ->> '$.oldestAt') AS oldestAt FROM kv WHERE key >= 'automatic-triage-group:' AND key < 'automatic-triage-group;' GROUP BY state").all()
+    const page = store.db.prepare("SELECT rowid,value FROM kv WHERE accumulation_state IN ('open','sealed','blocked') AND rowid > ? ORDER BY rowid LIMIT 51").all(after)
     const owners = page.slice(0, 50).map(row => {
       const group = JSON.parse(String(row.value)) as Group, manifest = this.host.handoffs.read(group.owner)
       return { owner: group.owner, generation: manifest.generation, state: group.state, lane: group.lane, source: group.source,

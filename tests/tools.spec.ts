@@ -869,3 +869,35 @@ it('refuses a report that started in an assignment a retry replaced, before it c
   expect(after.follows ?? []).toEqual([])
   expect(trigger.id).toBeTruthy()
 })
+
+it('serves oversized worker transcripts and rotated Main history with bounded previews and cached pagination', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('transcript-cache', '@bot inspect logs'))
+  const huge = `Tool output header\n${'x'.repeat(200_000)}`
+  const events = Array.from({ length: 60 }, (_, seq) => ({
+    type: 'tool/result' as const, seq, time: 1_000 + seq * 1_000,
+    data: { message: { role: 'tool' as const, content: [{ type: 'text' as const, text: `Step ${seq}: ${huge}` }] } },
+  }))
+  vi.mocked(h.controller.inspect).mockResolvedValue({ meta: { id: `worker-${ticket.id}` }, events } as never)
+  const firstPage = await read(`ticket/${ticket.id}/transcript`, { limit: 500 }) as { text: string; next_offset: number | null; total_chars: number }
+  expect(firstPage.next_offset).toBe(500)
+  const newestLine = JSON.parse(firstPage.text.split('\n')[0]!) as { type: string; preview: string; chars: number; read: string }
+  expect(newestLine).toMatchObject({ type: 'tool/result', read: `ticket/${ticket.id}/message/59` })
+  expect(newestLine.preview).toMatch(/^Step 59: Tool output header/)
+  expect(newestLine.preview.length).toBeLessThanOrEqual(80)
+  expect(newestLine.chars).toBeGreaterThan(200_000)
+  const secondPage = await read(`ticket/${ticket.id}/transcript`, { offset: 500, limit: 500 }) as { text: string }
+  expect(firstPage.text + secondPage.text).toContain(`ticket/${ticket.id}/message/55`)
+
+  configureWorkbench()
+  const oldMain = 'orchestrator-prev-segment'
+  h.runtime.store.set(KV.runtime.mainTransition(oldMain), {
+    from: oldMain, to: h.runtime.masterId, throughSeq: 59, at: '2026-12-03T00:00:00.000Z', phase: 'active',
+  })
+  vi.mocked(h.controller.inspect).mockResolvedValue({ meta: { id: oldMain, agentPreset: 'dsh-superagent-router' }, events } as never)
+  const historyList = await read(`conversation/history/${oldMain}`, { limit: 5 }) as { items: { seq: number; preview: string; read: string }[]; next_offset: number | null }
+  expect(historyList.items.map(item => item.seq)).toEqual([59, 58, 57, 56, 55])
+  expect(historyList.next_offset).toBe(5)
+  const singleEntry = await read(`conversation/history/${oldMain}/42`, { limit: 200 }) as { text: string; next_offset: number | null }
+  expect(singleEntry.text).toContain('"seq":42')
+  expect(singleEntry.next_offset).toBe(200)
+})

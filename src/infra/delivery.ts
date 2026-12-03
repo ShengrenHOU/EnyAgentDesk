@@ -40,29 +40,47 @@ function remember(seen: Seen, message: UserMessage, time: number): void {
   }
 }
 
+const shared = new WeakMap<Context, { delivery: AgentDelivery; refs: number }>()
+
 /**
  * Delivers messages to DSH agents at most once per request ID across active and restored Sessions.
  * Tracks delivered message IDs from live Session events, persisted history, and pending inboxes so retries from `Sessions` do not duplicate messages,
  * and marks delivered messages with `dsh-superagent`'s own source (`dsh-superagent`) rather than user RPCs so they are never mistaken for messages written by a person.
  */
 export class AgentDelivery {
+  static acquire(ctx: Context): { delivery: AgentDelivery; release(): void } {
+    const root = (ctx as { root?: Context }).root ?? ctx
+    let entry = shared.get(root)
+    if (!entry) { entry = { delivery: new AgentDelivery(root), refs: 0 }; shared.set(root, entry) }
+    entry.refs++
+    let released = false
+    return { delivery: entry.delivery, release() {
+      if (released) return
+      released = true
+      if (--entry!.refs === 0) { shared.delete(root); entry!.delivery.dispose() }
+    } }
+  }
   private readonly seen = new WeakMap<Session, Seen>()
+  private readonly listeners: (() => void)[] = []
   private state(session: Session): Seen {
     let seen = this.seen.get(session)
     if (!seen) { seen = { ids: new Set(), nativeIds: new Set(), claimed: new Set(), consumed: new Map() }; this.seen.set(session, seen) }
     return seen
   }
   constructor(private readonly ctx: Context) {
-    ctx.on('agent/inbox/claimed', ({ agent, message }) => {
+    this.listeners.push(ctx.on('agent/inbox/claimed', ({ agent, message }) => {
       const seen = this.state(agent.session)
       seen.claimed.add(message.id); seen.claimed.add(messageIdentity(message))
       const id = deliveryId(message); if (id) seen.claimed.add(id)
-    })
-    ctx.on('agent/status', ({ agent, status }) => { if (status === 'idle') this.seen.get(agent.session)?.claimed.clear() })
-    ctx.on('session/event', (session, event) => {
+    }))
+    this.listeners.push(ctx.on('agent/status', ({ agent, status }) => { if (status === 'idle') this.seen.get(agent.session)?.claimed.clear() }))
+    this.listeners.push(ctx.on('session/event', (session, event) => {
       if (event.type !== 'user/message') return
       remember(this.state(session), event.data, event.time)
-    })
+    }))
+  }
+  dispose(): void {
+    for (const stop of this.listeners.splice(0)) stop()
   }
   private async history(agent: Agent): Promise<Seen> {
     const state = this.state(agent.session)

@@ -41,6 +41,7 @@ export interface Machine {
   triageProduction?: boolean
   triageHandoff?: boolean
   triageShadow?: boolean
+  sourceRegistrationGraceMs?: number
   githubReadRepositories?: string[]
   codex?: { command: string; model?: string; readOnly?: boolean; networkAccess?: boolean; hostAccess?: boolean }
   git?: { name: string; email: string }

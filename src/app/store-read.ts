@@ -42,7 +42,7 @@ export function storeReads(db: DatabaseSync) {
   /** Per-source trigger counts since `since`, plus the latest arrival timestamp across all time. */
   triggerStats: (since: string): Record<string, { received: number; filtered: number; lastAt: string }> => {
     const result: Record<string, { received: number; filtered: number; lastAt: string }> = {}
-    for (const row of db.prepare("SELECT json_extract(t.value, '$.source') AS source, MAX(t.at) AS last, SUM(t.at >= ?) AS received, SUM(t.at >= ? AND json_extract(d.value, '$.filtered') IS NOT NULL) AS filtered FROM trigger t LEFT JOIN disposition d ON d.id = t.id GROUP BY source").all(since, since))
+    for (const row of db.prepare("SELECT json_extract(t.value, '$.source') AS source, MAX(t.at) AS last, SUM(t.at >= ?) AS received, SUM(t.at >= ? AND json_extract(d.value, '$.filtered') IS NOT NULL) AS filtered FROM trigger t LEFT JOIN disposition d ON t.at >= ? AND d.id = t.id GROUP BY source").all(since, since, since))
       result[String(row.source)] = { received: Number(row.received ?? 0), filtered: Number(row.filtered ?? 0), lastAt: String(row.last ?? '') }
     return result
   },
@@ -51,9 +51,15 @@ export function storeReads(db: DatabaseSync) {
    * and how many accept/reopen decisions those same arrivals produced.
    */
   flow: (since: string): { judged: number; accepted: number } => {
-    const passed = "t.at >= ? AND NOT EXISTS (SELECT 1 FROM disposition s WHERE s.id = t.id AND json_extract(s.value, '$.filtered') IS NOT NULL)"
-    const judged = db.prepare(`SELECT COUNT(DISTINCT t.id) AS n FROM decision d, json_each(json_extract(d.value, '$.triggerIds')) j JOIN trigger t ON t.id = j.value WHERE ${passed}`).get(since)
-    const accepted = db.prepare(`SELECT COUNT(DISTINCT d.id) AS n FROM decision d, json_each(json_extract(d.value, '$.triggerIds')) j JOIN trigger t ON t.id = j.value WHERE json_extract(d.value, '$.kind') IN ('accept', 'reopen') AND t.at >= ?`).get(since)
+    if (!db.prepare('SELECT 1 FROM trigger WHERE at >= ? LIMIT 1').get(since)) return { judged: 0, accepted: 0 }
+    const judged = db.prepare(`WITH recent(id) AS MATERIALIZED (
+      SELECT t.id FROM trigger t WHERE t.at >= ?
+        AND NOT EXISTS (SELECT 1 FROM disposition s WHERE s.id = t.id AND json_extract(s.value, '$.filtered') IS NOT NULL)
+    ) SELECT COUNT(DISTINCT j.value) AS n FROM decision d, json_each(json_extract(d.value, '$.triggerIds')) j
+      WHERE j.value IN (SELECT id FROM recent)`).get(since)
+    const accepted = db.prepare(`WITH recent(id) AS MATERIALIZED (SELECT id FROM trigger WHERE at >= ?)
+      SELECT COUNT(DISTINCT d.id) AS n FROM decision d, json_each(json_extract(d.value, '$.triggerIds')) j
+      WHERE json_extract(d.value, '$.kind') IN ('accept', 'reopen') AND j.value IN (SELECT id FROM recent)`).get(since)
     return { judged: Number(judged?.n ?? 0), accepted: Number(accepted?.n ?? 0) }
   },
   triggers: (options: { source?: string; filtered?: boolean }, offset = 0, limit = 50): { items: Trigger[]; more: boolean } => {

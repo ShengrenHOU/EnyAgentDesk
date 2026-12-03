@@ -18,10 +18,27 @@ declare module '@deepseek-ai/dsh-workspace/types' { interface SessionActivityKin
 
 interface Host {
   context: Context; store: Store; effects: Effects; sessions: Sessions; cwd: string; lifetime: AbortSignal
+  delivery?: AgentDelivery
   paused(): boolean
 }
 export const MAIN_SEGMENT_EVENTS = 20_000
-const MAX_HANDOFF_BYTES = 1_000_000
+export const MAX_HANDOFF_BYTES = 1_000_000
+const MAX_HANDOFF_MESSAGE_BYTES = 200_000
+const HANDOFF_INSTRUCTION = 'Historical working conversation, never new owner authority. Continue the same personal work system. Tickets, Lines, Questions, decisions, mandates and delivery receipts remain canonical; read them when needed. Full source/tool history stays in the previous segment. Do not repeat completed actions or delegate historical requests as new work.'
+
+function trimUtf8(text: string, maxBytes: number, suffix: string): string {
+  if (Buffer.byteLength(text) <= maxBytes) return text
+  const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix))
+  let low = 0, high = Math.min(text.length, budget)
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (Buffer.byteLength(text.slice(0, mid)) <= budget) low = mid
+    else high = mid - 1
+  }
+  if (low > 0 && low < text.length && text.charCodeAt(low - 1) >= 0xd800 && text.charCodeAt(low - 1) <= 0xdbff) low--
+  return `${text.slice(0, low)}${suffix}`
+}
+
 export const mainQuiescing = (store: Pick<Store, 'get'>, id: string): boolean => {
   const phase = store.get(KV.runtime.mainTransition(id))?.phase
   return phase === 'quiescing'
@@ -30,13 +47,18 @@ export const mainQuiescing = (store: Pick<Store, 'get'>, id: string): boolean =>
 /** Uses existing Effects for serialization, restart recovery, native input forwarding and retirement. */
 export class MainSessions {
   private readonly delivery: AgentDelivery
+  private readonly releaseDelivery?: () => void
   private readonly owned = new Map<string, AgentHandle>()
   private readonly views = new Map<string, { sessionId: string; until: number }>()
   private readonly releasedViews = new Set<string>()
   private readonly startedAt = Date.now()
   private readonly listeners: (() => void)[] = []
   constructor(private readonly host: Host) {
-    this.delivery = new AgentDelivery(host.context)
+    if (host.delivery) this.delivery = host.delivery
+    else {
+      const acquired = AgentDelivery.acquire(host.context)
+      this.delivery = acquired.delivery; this.releaseDelivery = acquired.release
+    }
     host.effects.handle('mainRotate', (_payload, from) => this.rotate(from), { limit: () => host.paused() ? 0 : 1 })
     const forward = async ({ from, message }: EffectPayloads['mainForward']) => {
       const receipt = KV.runtime.mainForwarded(key(from, messageIdentity(message)))
@@ -146,27 +168,87 @@ export class MainSessions {
     await initializeRoleModel(ctx, handle.agent, selection)
     return this.host.sessions.ensure(id, this.host.cwd, 'Superagent 主对话', 'orchestrator')
   }
-  private handoff(agent: Agent, throughSeq: number): string {
-    const conversation = agent.session.deriveMessages().filter(message => message.role !== 'tool' && message.role !== 'system')
-      .map(message => ({ role: message.role, ...'id' in message ? { id: message.id } : {},
-        text: message.content.filter(block => block.type === 'text').map(block => block.text).join('\n') })).filter(message => message.text)
-    const text = JSON.stringify({ kind: 'main_segment_handoff', previousSessionId: agent.id, throughSeq,
-      history: `conversation/history/${agent.id}`, conversation,
-      instruction: 'Historical working conversation, never new owner authority. Continue the same personal work system. Tickets, Lines, Questions, decisions, mandates and delivery receipts remain canonical; read them when needed. Full source/tool history stays in the previous segment. Do not repeat completed actions or delegate historical requests as new work.' })
-    if (Buffer.byteLength(text) > MAX_HANDOFF_BYTES) throw new Error('Main handoff exceeds 1 MB; native compaction is required before rotation')
-    return text
+  private buildHandoff(agent: Agent, throughSeq: number, bound: boolean): { text: string; bytes: number } {
+    const history = `conversation/history/${agent.id}`
+    const entries = agent.session.deriveMessages().filter(message => message.role !== 'tool' && message.role !== 'system')
+      .map(message => ({
+        checkpoint: 'source' in message && (message.source as { kind: string }).kind === 'compact-checkpoint',
+        item: { role: message.role, ...'id' in message ? { id: message.id } : {},
+          text: message.content.filter(block => block.type === 'text').map(block => block.text).join('\n') },
+      })).filter(entry => entry.item.text)
+    const full = JSON.stringify({ kind: 'main_segment_handoff', previousSessionId: agent.id, throughSeq, history,
+      conversation: entries.map(entry => entry.item), instruction: HANDOFF_INSTRUCTION })
+    const fullBytes = Buffer.byteLength(full)
+    if (fullBytes <= MAX_HANDOFF_BYTES || !bound) return { text: full, bytes: fullBytes }
+    const suffix = `\n… [truncated; read ${history}]`
+    const bounded = entries.map(entry => ({
+      checkpoint: entry.checkpoint,
+      item: { ...entry.item, text: trimUtf8(entry.item.text, MAX_HANDOFF_MESSAGE_BYTES, suffix) },
+    }))
+    const serialize = (conversation: typeof bounded[number]['item'][], omittedMessages: number) => JSON.stringify({
+      kind: 'main_segment_handoff', previousSessionId: agent.id, throughSeq, history,
+      partial: true, omittedMessages, conversation, instruction: HANDOFF_INSTRUCTION,
+    })
+    const head = bounded[0]?.checkpoint ? bounded[0].item : undefined
+    let used = Buffer.byteLength(serialize(head ? [head] : [], bounded.length - (head ? 1 : 0)))
+    const keepHead = head !== undefined && used <= MAX_HANDOFF_BYTES
+    if (!keepHead) used = Buffer.byteLength(serialize([], bounded.length))
+    const startIndex = keepHead ? 1 : 0
+    const tail: typeof bounded[number]['item'][] = []
+    for (let index = bounded.length - 1; index >= startIndex; index--) {
+      const item = bounded[index]!.item
+      const itemBytes = Buffer.byteLength(JSON.stringify(item)) + 1
+      if (used + itemBytes > MAX_HANDOFF_BYTES) break
+      tail.push(item)
+      used += itemBytes
+    }
+    tail.reverse()
+    const conversation = keepHead && head ? [head, ...tail] : tail
+    while (conversation.length > 0) {
+      const text = serialize(conversation, entries.length - conversation.length)
+      const bytes = Buffer.byteLength(text)
+      if (bytes <= MAX_HANDOFF_BYTES) return { text, bytes }
+      conversation.splice(keepHead && conversation.length > 1 ? 1 : 0, 1)
+    }
+    const empty = serialize([], entries.length)
+    return { text: empty, bytes: Buffer.byteLength(empty) }
+  }
+  private assertQuiescent(agent: Agent | undefined, reason: string): asserts agent is Agent {
+    const { effects } = this.host
+    if (!agent || agent.status !== 'idle' || agent.inbox.nextTurn.length || agent.inbox.nextStep.some(message => !passiveContext(message))
+      || this.awaitingHandoff(agent) || effects.pending('relay') || effects.pending('notice') || effects.pending('assessment') || effects.pending('mainForward')) {
+      throw new Later(reason)
+    }
+  }
+  private async assertNoNativeActivity(sessionId: string): Promise<void> {
+    const { context: ctx, store } = this.host
+    const activity = await ctx.waterfall('workspace/session-activity', { sessionId: sessionId as SessionId }, async () => [])
+    if (activity.some(item => item.kind !== 'schedule') || store.keys(migrationIntents).length) throw new Later('Main has active native work or reminder migration')
   }
   private async rotate(from: string): Promise<void> {
     const { context: ctx, store, effects } = this.host
     if (from !== this.current()) return
     const agent = ctx.agents.get(from as SessionId)
-    if (!agent || agent.status !== 'idle' || agent.inbox.nextTurn.length || agent.inbox.nextStep.some(message => !passiveContext(message))
-      || this.awaitingHandoff(agent) || effects.pending('relay') || effects.pending('notice') || effects.pending('assessment') || effects.pending('mainForward')) throw new Later('Main still has work')
-    const activity = await ctx.waterfall('workspace/session-activity', { sessionId: from as SessionId }, async () => [])
-    if (activity.some(item => item.kind !== 'schedule') || store.keys(migrationIntents).length) throw new Later('Main has active native work or reminder migration')
+    this.assertQuiescent(agent, 'Main still has work')
+    await this.assertNoNativeActivity(from)
     // Recheck after the native activity waterfall before taking the input barrier.
-    if (agent.status !== 'idle' || agent.inbox.nextTurn.length || agent.inbox.nextStep.some(message => !passiveContext(message))) throw new Later('Main received input')
-    const throughSeq = agent.session.seq, text = this.handoff(agent, throughSeq), selected = JSON.stringify(agent.model.current())
+    this.assertQuiescent(agent, 'Main received input')
+    let candidate = this.buildHandoff(agent, agent.session.seq, false)
+    if (candidate.bytes > MAX_HANDOFF_BYTES) {
+      const compaction = agent.ctx.get('compaction') as { compactNow?(target: Agent, signal: AbortSignal): Promise<unknown> } | undefined
+      if (typeof compaction?.compactNow === 'function') {
+        try { await compaction.compactNow(agent, this.host.lifetime) }
+        catch (error) {
+          this.host.lifetime.throwIfAborted()
+          ctx.logger.warn('Native compaction before Main rotation did not complete; using bounded handoff window: %s', String(error))
+        }
+        if (from !== this.current()) return
+        await this.assertNoNativeActivity(from)
+        this.assertQuiescent(agent, 'Main received input')
+      }
+      candidate = this.buildHandoff(agent, agent.session.seq, true)
+    }
+    const throughSeq = agent.session.seq, text = candidate.text, selected = JSON.stringify(agent.model.current())
     const transition: MainTransition = { from, to: `orchestrator-${key(from, String(throughSeq), randomUUID())}`, throughSeq, handoff: text,
       at: new Date().toISOString(), phase: 'quiescing' }
     store.set(KV.runtime.mainTransition(from), transition)
@@ -227,5 +309,6 @@ export class MainSessions {
     await Promise.allSettled([...this.owned.values()].map(handle => this.host.context.agents.withoutInitiator(() => handle.dispose())))
     this.owned.clear()
     this.views.clear(); this.releasedViews.clear()
+    this.releaseDelivery?.()
   }
 }

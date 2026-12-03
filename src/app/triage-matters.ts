@@ -46,6 +46,13 @@ const memberId = (batch: ProductionBatch, local: string) => hash([batch.id, batc
 const canonicalId = (id: string) => hash(['semantic-matter-v1', id])
 const workMatch = "EXISTS (SELECT 1 FROM json_each(?) work WHERE json_extract(work.value, '$.kind') = json_extract(kv.value, '$.handoff.kind') AND json_extract(work.value, '$.id') = json_extract(kv.value, '$.handoff.id'))"
 type EvidenceResolver = (trigger: Trigger) => (ImEvidence & { configuration: string }) | undefined
+type ReadCache = { batches: Map<string, ProductionBatch>; triggers: Map<string, Trigger | undefined> }
+const readCaches = new WeakMap<Map<string, boolean>, ReadCache>()
+const cacheFor = (readable: Map<string, boolean>): ReadCache => {
+  let state = readCaches.get(readable)
+  if (!state) { state = { batches: new Map(), triggers: new Map() }; readCaches.set(readable, state) }
+  return state
+}
 /** Application-owned canonical read projection with immutable provenance and reversible semantic links. */
 export class TriageMatters {
   constructor(private readonly store: Store, private readonly evidence: EvidenceResolver, private readonly header?: (trigger: Trigger) => ImMessageHeader) {}
@@ -56,10 +63,26 @@ export class TriageMatters {
     }
     return [target, ...(readLine(this.store, target.id)?.tickets ?? []).map(id => ({ kind: 'ticket' as const, id }))]
   }
-  private batch(id: string) { const batch = this.store.get<ProductionBatch>(`triage-production:${id}`); if (!batch) throw new Error('Unknown evidence receipt'); return batch }
+  private batch(id: string, cache?: Map<string, boolean>) {
+    const batches = cache && cacheFor(cache).batches, cached = batches?.get(id)
+    if (cached) return cached
+    const batch = this.store.get<ProductionBatch>(`triage-production:${id}`)
+    if (!batch) throw new Error('Unknown evidence receipt')
+    batches?.set(id, batch)
+    return batch
+  }
+  private trigger(id: string, cache?: Map<string, boolean>) {
+    if (!cache) return this.store.triggers.get(id)
+    const triggers = cacheFor(cache).triggers
+    if (triggers.has(id)) return triggers.get(id)
+    const trigger = this.store.triggers.get(id)
+    triggers.set(id, trigger)
+    return trigger
+  }
   private scope(batch: ProductionBatch) { if (!batch.inputs[0]) throw new Error('Empty evidence receipt'); return imScope(batch.inputs[0].identity) }
   /** A receipt-local suggestion may have continued an older canonical matter. Never synthesize its handoff ID. */
   handoffReference(batch: ProductionBatch, localId: string, cache: Map<string, boolean>) {
+    cacheFor(cache).batches.set(batch.id, batch)
     const member = this.store.get(members(memberId(batch, localId)))
     const matter = member && this.store.get(matters(member.matterId))
     if (!matter || !this.isReadable(matter, cache)) return undefined
@@ -67,6 +90,7 @@ export class TriageMatters {
   }
   /** Show the proposed step on its own receipt until a newer judgment or handoff supersedes it. */
   pendingReview(batch: ProductionBatch, localId: string, cache: Map<string, boolean>) {
+    cacheFor(cache).batches.set(batch.id, batch)
     const member = this.store.get(members(memberId(batch, localId)))
     const matter = member && this.store.get(matters(member.matterId)), handoff = matter?.handoff
     const review = handoff?.review
@@ -76,7 +100,7 @@ export class TriageMatters {
   }
   /** A line only reads its latest saved review proposals. The original receipt still owns the evidence. */
   lineReviews(lineId: string): LineReview[] {
-    const rows = this.store.db.prepare(`SELECT value FROM kv WHERE key LIKE 'triage-matter:%'
+    const rows = this.store.db.prepare(`SELECT value FROM kv WHERE key >= 'triage-matter:' AND key < 'triage-matter;'
       AND value ->> '$.handoff.kind' = 'line' AND value ->> '$.handoff.id' = ?
       AND value ->> '$.handoff.review.revision' = value ->> '$.revision'
       ORDER BY value ->> '$.handoff.at' DESC, key LIMIT 12`).all(lineId)
@@ -86,8 +110,9 @@ export class TriageMatters {
       const review = matter.handoff!.review!
       const member = this.store.get(members(review.memberId))
       if (!member || member.matterId !== matter.id) return []
-      const batch = this.store.get<ProductionBatch>(`triage-production:${member.batchId}`)
-      if (!batch || batch.state !== 'completed' || batch.generation !== member.generation) return []
+      let batch: ProductionBatch
+      try { batch = this.batch(member.batchId, readable) } catch { return [] }
+      if (batch.state !== 'completed' || batch.generation !== member.generation) return []
       const local = batch.result?.matters.find(item => item.id === member.localMatterId)
       const current = local && batch.result?.items.some(item => {
         if (item.kind !== 'suggested_action' || !local.triggerIds.includes(item.triggerId)) return false
@@ -98,22 +123,27 @@ export class TriageMatters {
       return [{ reference: member.id, batchId: batch.id, generation: member.generation, title: matter.title, nextStep: review.nextStep }]
     })
   }
-  private readable(batch: ProductionBatch) {
-    return batch.inputs.every(input => { const trigger = this.store.triggers.get(input.triggerId), current = trigger && this.evidence(trigger)
+  private readable(batch: ProductionBatch, cache?: Map<string, boolean>) {
+    return batch.inputs.every(input => { const trigger = this.trigger(input.triggerId, cache), current = trigger && this.evidence(trigger)
       return !!current && input.fingerprint === hash({ trigger, evidence: current }) })
+  }
+  private receiptReadableById(id: string, cache: Map<string, boolean>) {
+    if (cache.has(id)) return cache.get(id)!
+    try { return this.receiptReadable(this.batch(id, cache), cache) } catch { cache.set(id, false); return false }
   }
   /** Covers derived receipt prose too, including citations to earlier source configurations. */
   receiptReadable(batch: ProductionBatch, cache = new Map<string, boolean>()) {
+    cacheFor(cache).batches.set(batch.id, batch)
     if (cache.has(batch.id)) return cache.get(batch.id)!
     const pending = [batch], visited = new Set<string>(), enqueued = new Set<string>([batch.id])
     while (pending.length) {
       const current = pending.pop()!; if (visited.has(current.id) || cache.get(current.id) === true) continue; visited.add(current.id)
-      if (cache.get(current.id) === false || !this.readable(current)) { cache.set(batch.id, false); return false }
+      if (cache.get(current.id) === false || !this.readable(current, cache)) { cache.set(batch.id, false); return false }
       for (const id of current.matterProvenance ?? []) {
-        try { if (!enqueued.has(id) && cache.get(id) !== true) { enqueued.add(id); pending.push(this.batch(id)) } } catch { cache.set(batch.id, false); return false }
+        try { if (!enqueued.has(id) && cache.get(id) !== true) { enqueued.add(id); pending.push(this.batch(id, cache)) } } catch { cache.set(batch.id, false); return false }
       }
       for (const proposal of current.result?.proposals ?? []) for (const ref of proposal.evidence) {
-        try { if (!enqueued.has(ref.batchId) && cache.get(ref.batchId) !== true) { enqueued.add(ref.batchId); pending.push(this.batch(ref.batchId)) } } catch { cache.set(batch.id, false); return false }
+        try { if (!enqueued.has(ref.batchId) && cache.get(ref.batchId) !== true) { enqueued.add(ref.batchId); pending.push(this.batch(ref.batchId, cache)) } } catch { cache.set(batch.id, false); return false }
       }
     }
     for (const id of visited) cache.set(id, true)
@@ -122,14 +152,14 @@ export class TriageMatters {
   private assertReadable(batch: ProductionBatch, cache = new Map<string, boolean>()) { if (!this.receiptReadable(batch, cache)) throw new Error('Matter evidence source permission or configuration changed') }
   private get(id: string) { const matter = this.store.get(matters(id)); if (!matter) throw new Error('Unknown canonical matter'); return matter }
   private ledger(batch: ProductionBatch) { return this.store.get(reads(key(batch))) ?? { candidates: {}, contexts: {} } }
-  private citationsReadable(event: Event, cache: Map<string, boolean>) { return [...event.evidence.map(ref => ref.batchId), ...(event.dependencies ?? [])].every(id => { try { return this.receiptReadable(this.batch(id), cache) } catch { return false } }) }
-  private history(id: string) { return this.store.db.prepare("SELECT value FROM kv WHERE key LIKE 'triage-matter-event:%' AND json_extract(value, '$.matterId') = ? ORDER BY rowid").all(id).map(row => JSON.parse(String(row.value)) as Event) }
-  private membership(id: string) { return this.store.db.prepare("SELECT value FROM kv WHERE key LIKE 'triage-matter-member:%' AND json_extract(value, '$.matterId') = ? ORDER BY rowid").all(id).map(row => JSON.parse(String(row.value)) as Member) }
-  private isReadable(matter: Matter, cache = new Map<string, boolean>()) {
-    try { return this.receiptReadable(this.batch(matter.anchorBatchId), cache) && this.membership(matter.id).every(member => this.receiptReadable(this.batch(member.batchId), cache)) && this.history(matter.id).every(event => this.citationsReadable(event, cache)) } catch { return false }
+  private citationsReadable(event: Event, cache: Map<string, boolean>) { return [...event.evidence.map(ref => ref.batchId), ...(event.dependencies ?? [])].every(id => this.receiptReadableById(id, cache)) }
+  private history(id: string) { return this.store.db.prepare('SELECT value FROM kv WHERE matter_event_of IS NOT NULL AND matter_event_of = ? ORDER BY rowid').all(id).map(row => JSON.parse(String(row.value)) as Event) }
+  private membership(id: string) { return this.store.db.prepare('SELECT value FROM kv WHERE matter_member_of IS NOT NULL AND matter_member_of = ? ORDER BY rowid').all(id).map(row => JSON.parse(String(row.value)) as Member) }
+  private isReadable(matter: Matter, cache = new Map<string, boolean>(), linked?: Member[]) {
+    try { return this.receiptReadableById(matter.anchorBatchId, cache) && (linked ?? this.membership(matter.id)).every(member => this.receiptReadableById(member.batchId, cache)) && this.history(matter.id).every(event => this.citationsReadable(event, cache)) } catch { return false }
   }
-  private contextWarnings(member: Member) {
-    const batch = this.batch(member.batchId), local = batch.result?.matters.find(local => local.id === member.localMatterId)
+  private contextWarnings(member: Member, source?: ProductionBatch, cache?: Map<string, boolean>) {
+    const batch = source ?? this.batch(member.batchId, cache), local = batch.result?.matters.find(local => local.id === member.localMatterId)
     return (local?.triggerIds ?? []).map(triggerId => {
       const context = batch.contexts[triggerId], observed = context?.manifest.anchor.observed
       return { triggerId, gaps: context?.manifest.gaps ?? ['context_unavailable'], contextComplete: false as const,
@@ -139,7 +169,7 @@ export class TriageMatters {
     })
   }
   private view(matter: Matter, cache = new Map<string, boolean>()) {
-    const readable = this.isReadable(matter, cache), batch = this.batch(matter.anchorBatchId), linked = this.membership(matter.id)
+    const linked = this.membership(matter.id), readable = this.isReadable(matter, cache, linked), batch = this.batch(matter.anchorBatchId, cache)
     const target = readable && matter.handoff && (matter.handoff.kind === 'ticket' ? this.store.tickets.get(matter.handoff.id) : readLine(this.store, matter.handoff.id))
     return { id: matter.id, revision: matter.revision, createdAt: matter.createdAt, updatedAt: matter.updatedAt,
       redacted: !readable, stale: matter.observedRevision === undefined || evidenceRevision(this.store, batch.inputs[0]!.identity) > matter.observedRevision,
@@ -147,8 +177,8 @@ export class TriageMatters {
         conversation: batch.inputs[0]!.identity.conversation, ...(matter.related !== undefined ? { related: matter.related } : {}),
         ...(matter.handoff ? { handoff: { ...matter.handoff, ...(target ? { title: target.title } : {}) } } : {}) } : {}),
       memberCount: linked.length, members: readable ? linked.slice(0, 25).map(member => {
-        const local = this.batch(member.batchId).result?.matters.find(local => local.id === member.localMatterId)
-        return { ...member, ...(local ? { local } : {}), contexts: this.contextWarnings(member) }
+        const source = this.batch(member.batchId, cache), local = source.result?.matters.find(local => local.id === member.localMatterId)
+        return { ...member, ...(local ? { local } : {}), contexts: this.contextWarnings(member, source, cache) }
       }) : [], membersLimited: readable && linked.length > 25,
       warning: 'Evidence-based suggestion only. Sender identity and authority are not established; no business obligation resolved.' }
   }
@@ -156,25 +186,28 @@ export class TriageMatters {
   overview(page: { before?: number; limit?: number; scope?: string; active?: boolean; target?: MatterTarget } = {}) {
     const limit = page.limit ?? 25, before = page.before ?? Number.MAX_SAFE_INTEGER
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(before) || before < 1) throw new Error('Invalid matter page')
-    const clauses = ["key LIKE 'triage-matter:%'"], args: (string | number)[] = []
+    const activeClause = "EXISTS (SELECT 1 FROM kv m WHERE m.matter_member_of IS NOT NULL AND m.matter_member_of = json_extract(kv.value, '$.id'))"
+    const clauses = ["key >= 'triage-matter:' AND key < 'triage-matter;'"], args: (string | number)[] = []
     if (page.scope) { clauses.push("json_extract(value, '$.scope') = ?"); args.push(page.scope) }
     if (page.target) { clauses.push(workMatch); args.push(JSON.stringify(this.workTargets(page.target))) }
-    if (page.active) clauses.push("EXISTS (SELECT 1 FROM kv m WHERE m.key LIKE 'triage-matter-member:%' AND json_extract(m.value, '$.matterId') = json_extract(kv.value, '$.id'))")
+    if (page.active) clauses.push(activeClause)
     const where = clauses.join(' AND ')
+    const unresolvedFilter = `json_extract(value, '$.assessment') IN ('unknown', 'suggested_action')${page.active ? '' : ` AND ${activeClause}`}`
     const rows = this.store.db.prepare(`SELECT rowid AS cursor, value FROM kv WHERE ${where} AND rowid < ? ORDER BY rowid DESC LIMIT ?`).all(...args, before, limit + 1)
-    const totals = this.store.db.prepare(`SELECT count(*) AS total, min(json_extract(value, '$.createdAt')) AS oldestAt FROM kv WHERE ${where}`).get(...args)!
-    const unresolved = this.store.db.prepare(`SELECT count(*) AS total, min(json_extract(value, '$.createdAt')) AS oldestAt FROM kv WHERE ${where}
-      AND json_extract(value, '$.assessment') IN ('unknown', 'suggested_action')
-      AND EXISTS (SELECT 1 FROM kv m WHERE m.key LIKE 'triage-matter-member:%' AND json_extract(m.value, '$.matterId') = json_extract(kv.value, '$.id'))`).get(...args)!
+    const summary = this.store.db.prepare(`SELECT count(*) AS total, min(json_extract(value, '$.createdAt')) AS oldestAt,
+      count(*) FILTER (WHERE ${unresolvedFilter}) AS unresolvedTotal,
+      min(json_extract(value, '$.createdAt')) FILTER (WHERE ${unresolvedFilter}) AS unresolvedOldestAt
+      FROM kv WHERE ${where}`).get(...args)!
     const selected = rows.slice(0, limit), readable = new Map<string, boolean>()
-    return { unresolved: { total: Number(unresolved.total), oldestAt: unresolved.oldestAt ? String(unresolved.oldestAt) : null }, total: Number(totals.total), oldestAt: totals.oldestAt ? String(totals.oldestAt) : null,
+    return { unresolved: { total: Number(summary.unresolvedTotal), oldestAt: summary.unresolvedOldestAt ? String(summary.unresolvedOldestAt) : null },
+      total: Number(summary.total), oldestAt: summary.oldestAt ? String(summary.oldestAt) : null,
       nextBefore: rows.length > limit ? Number(selected.at(-1)!.cursor) : null, groups: selected.map(row => this.view(JSON.parse(String(row.value)) as Matter, readable)) }
   }
   /** Import at most 25 receipt groups per requested scope page. Never infer semantic links or rewrite a receipt. */
   private importLegacy(batch: ProductionBatch) {
     const identity = batch.inputs[0]!.identity, scope = this.scope(batch), after = this.store.get(imports(scope)) ?? 0
-    const rows = this.store.db.prepare(`SELECT rowid AS cursor, value FROM kv WHERE key LIKE 'triage-production:%' AND rowid > ?
-      AND json_extract(value, '$.state') = 'completed' AND json_extract(value, '$.inputs[0].identity.provider') = ?
+    const rows = this.store.db.prepare(`SELECT rowid AS cursor, value FROM kv WHERE production_state = 'completed' AND rowid > ?
+      AND json_extract(value, '$.inputs[0].identity.provider') = ?
       AND json_extract(value, '$.inputs[0].identity.account') = ? AND json_extract(value, '$.inputs[0].identity.conversation') = ? ORDER BY rowid LIMIT 26`)
       .all(after, identity.provider, identity.account, identity.conversation)
     for (const row of rows.slice(0, 25)) { const old = JSON.parse(String(row.value)) as ProductionBatch; this.apply(old, [], true); this.store.set(imports(scope), Number(row.cursor)) }
@@ -333,22 +366,22 @@ export class TriageMatters {
   /** Keyset-page the immutable source receipts associated with work, across native conversation scopes. */
   workEvidence(target: MatterTarget, before = Number.MAX_SAFE_INTEGER, limit = 20) {
     if (!Number.isSafeInteger(before) || before < 1 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new Error('Invalid evidence page')
-    const rows = this.store.db.prepare(`SELECT member.rowid AS cursor, member.value AS member, kv.value AS matter FROM kv AS member
-      JOIN kv ON kv.key = 'triage-matter:' || json_extract(member.value, '$.matterId')
-      WHERE member.key LIKE 'triage-matter-member:%' AND ${workMatch} AND member.rowid < ? ORDER BY member.rowid DESC LIMIT ?`)
+    const rows = this.store.db.prepare(`SELECT member.rowid AS cursor, member.value AS member, kv.value AS matter FROM kv
+      JOIN kv AS member ON member.matter_member_of IS NOT NULL AND member.matter_member_of = json_extract(kv.value, '$.id')
+      WHERE kv.key >= 'triage-matter:' AND kv.key < 'triage-matter;' AND ${workMatch} AND member.rowid < ? ORDER BY member.rowid DESC LIMIT ?`)
       .all(JSON.stringify(this.workTargets(target)), before, limit + 1)
-    const access = new Map<string, boolean>()
+    const access = new Map<string, boolean>(), readable = new Map<string, boolean>()
     return { items: rows.slice(0, limit).map(row => {
       const member = JSON.parse(String(row.member)) as Member, matter = JSON.parse(String(row.matter)) as Matter
-      if (!access.has(matter.id)) access.set(matter.id, this.isReadable(matter))
-      const readable = access.get(matter.id)!
-      const batch = readable ? this.batch(member.batchId) : undefined
+      if (!access.has(matter.id)) access.set(matter.id, this.isReadable(matter, readable))
+      const allowed = access.get(matter.id)!
+      const batch = allowed ? this.batch(member.batchId, readable) : undefined
       const local = batch?.result?.matters.find(item => item.id === member.localMatterId)
       const input = batch?.inputs.find(item => local?.triggerIds.includes(item.triggerId))
-      const trigger = input && this.store.triggers.get(input.triggerId)
+      const trigger = input && this.trigger(input.triggerId, readable)
       const anchor = input && batch?.contexts[input.triggerId]?.manifest.anchor
-      return { reference: member.id, matterId: matter.id, revision: matter.revision, redacted: !readable,
-        ...(readable ? { title: matter.title, assessment: matter.assessment } : {}),
+      return { reference: member.id, matterId: matter.id, revision: matter.revision, redacted: !allowed,
+        ...(allowed ? { title: matter.title, assessment: matter.assessment } : {}),
         ...(input && trigger ? { provider: input.identity.provider, header: this.header?.(trigger) ?? { at: trigger.at },
           partial: input.partial || !!anchor?.observed?.partial, ...(anchor ? { anchorStatus: anchor.status } : {}),
           ...(anchor?.observed?.text ? { excerpt: anchor.observed.text.slice(0, 500) } : {}), ...(trigger.url ? { url: trigger.url } : {}) } : {}) }
@@ -403,18 +436,19 @@ export class TriageMatters {
   }
   detail(batch: ProductionBatch, id: string, before?: number) {
     return this.store.atomic(() => {
-    const matter = this.get(id); this.assertReadable(batch)
+    const readable = new Map<string, boolean>(), matter = this.get(id); this.assertReadable(batch, readable)
     if (matter.scope !== this.scope(batch)) throw new Error('Foreign matter scope')
-    const view = this.view(matter)
+    const view = this.view(matter, readable)
     if (view.redacted) return { ...view, events: [], nextBefore: null }
     const cursor = before ?? Number.MAX_SAFE_INTEGER
     if (!Number.isSafeInteger(cursor) || cursor < 1) throw new Error('Invalid matter history page')
     const ledger = this.ledger(batch); this.recordRead(ledger, matter); this.store.set(reads(key(batch)), ledger)
-    const rows = this.store.db.prepare("SELECT rowid AS cursor, value FROM kv WHERE key LIKE 'triage-matter-event:%' AND json_extract(value, '$.matterId') = ? AND rowid < ? ORDER BY rowid DESC LIMIT 26").all(id, cursor)
+    const rows = this.store.db.prepare('SELECT rowid AS cursor, value FROM kv WHERE matter_event_of IS NOT NULL AND matter_event_of = ? AND rowid < ? ORDER BY rowid DESC LIMIT 26').all(id, cursor)
     return { ...view, events: rows.slice(0, 25).map(row => {
       const event = JSON.parse(String(row.value)) as Event, member = this.store.get(members(event.memberId))
-      const local = member ? this.batch(member.batchId).result?.matters.find(local => local.id === member.localMatterId) : undefined
-      return { ...event, ...(member ? { member } : {}), contexts: member ? this.contextWarnings(member) : [], ...(local ? { local } : {}) }
+      const source = member ? this.batch(member.batchId, readable) : undefined
+      const local = member && source ? source.result?.matters.find(local => local.id === member.localMatterId) : undefined
+      return { ...event, ...(member ? { member } : {}), contexts: member ? this.contextWarnings(member, source, readable) : [], ...(local ? { local } : {}) }
     }), nextBefore: rows.length > 25 ? Number(rows[24]!.cursor) : null }
     })
   }

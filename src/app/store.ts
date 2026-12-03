@@ -32,7 +32,10 @@ const SETS: Record<string, Record<string, string>> = {
   kv: {
     production_state: "TEXT AS (CASE WHEN key >= 'triage-production:' AND key < 'triage-production;' THEN value ->> '$.state' END)",
     production_owner: "TEXT AS (CASE WHEN key >= 'triage-production:' AND key < 'triage-production;' THEN value ->> '$.owner' END)",
+    production_unresolved: "INTEGER AS (CASE WHEN key >= 'triage-production:' AND key < 'triage-production;' AND (value ->> '$.state' IN ('queued', 'preparing', 'awaiting', 'blocked') OR (value ->> '$.state' = 'completed' AND (instr(value, '\"unknown\"') > 0 OR instr(value, '\"suggested_action\"') > 0))) THEN 1 END)",
     accumulation_state: "TEXT AS (CASE WHEN key >= 'automatic-triage-group:' AND key < 'automatic-triage-group;' THEN value ->> '$.state' END)",
+    matter_member_of: "TEXT AS (CASE WHEN key >= 'triage-matter-member:' AND key < 'triage-matter-member;' THEN value ->> '$.matterId' END)",
+    matter_event_of: "TEXT AS (CASE WHEN key >= 'triage-matter-event:' AND key < 'triage-matter-event;' THEN value ->> '$.matterId' END)",
   },
   disposition: { held: "TEXT AS (CASE WHEN value ->> '$.triage.phase' IS NULL THEN value ->> '$.triage.owner' END)" },
   ticket: {
@@ -60,6 +63,7 @@ export class Store implements Repositories {
   readonly db: DatabaseSync
   private readonly readOnly: boolean
   private handoffSnapshot?: ReturnType<Store['read']['triageHandoffStatus']>
+  private settingsSnapshot?: { revision: number | undefined; value: Settings }
   /**
    * Opens or creates the SQLite database at `path`, migrating schema 10 to schema 11 in a single transaction.
    * @param report - Receives errors thrown by `afterCommit` callbacks without failing the committed transaction.
@@ -167,7 +171,11 @@ export class Store implements Repositories {
     this.db.exec(`SAVEPOINT ${name}`)
     let value: T
     try { value = operation(); this.db.exec(`RELEASE ${name}`) }
-    catch (error) { this.db.exec(`ROLLBACK TO ${name}`); this.db.exec(`RELEASE ${name}`); throw error }
+    catch (error) {
+      this.db.exec(`ROLLBACK TO ${name}`); this.db.exec(`RELEASE ${name}`)
+      this.handoffSnapshot = undefined; this.settingsSnapshot = undefined
+      throw error
+    }
     finally { this.depth-- }
     const actions = this.committed.splice(level)[0]!
     if (level) this.committed[level - 1]!.push(...actions)
@@ -200,9 +208,10 @@ export class Store implements Repositories {
       this.invalidateHandoff(name); this.afterCommit(this.invalidateViews)
     }
   }
-  /** Unrelated Source checkpoints must not make status readers rescan the handoff ledger. */
+  /** Unrelated Source checkpoints must not make status readers rescan the handoff ledger or reparse unchanged settings. */
   private invalidateHandoff(name: string): void {
     if (name.startsWith('automatic-triage-group:') || name.startsWith('triage-production:')) this.handoffSnapshot = undefined
+    if (name === KV.settings.revision || name.startsWith(KV.settings.version.prefix)) this.settingsSnapshot = undefined
   }
   /** Returns all KV keys belonging to `family` or starting with `prefix`. */
   keys<V>(family: Family<V, never>): Key<V>[]
@@ -215,8 +224,15 @@ export class Store implements Repositories {
 
   /** Versioned settings snapshots; the current settings are the snapshot of the latest revision. */
   private readonly settingsVersions = new Versions<SettingsVersion>(this, KV.settings.revision, KV.settings.version)
-  /** Current validated settings. */
-  settings(): Settings { return SettingsSchema.parse(this.settingsVersions.current()?.settings ?? {}) }
+  /** Current validated settings, cached by revision outside open write transactions. */
+  settings(): Settings {
+    if (this.depth || this.readOnly) return SettingsSchema.parse(this.settingsVersions.current()?.settings ?? {})
+    const revision = this.get(KV.settings.revision)
+    if (!this.settingsSnapshot || this.settingsSnapshot.revision !== revision) {
+      this.settingsSnapshot = { revision, value: SettingsSchema.parse(this.settingsVersions.current()?.settings ?? {}) }
+    }
+    return structuredClone(this.settingsSnapshot.value)
+  }
   /** Revision of one settings block; each configuration page saves against its own block for optimistic concurrency. */
   blockRevision(block: SettingsSave): number { return this.get(KV.settings.block(block)) ?? 0 }
   /** Saves settings as the next revision (making it current) and increments `record.block`'s revision counter when present. */

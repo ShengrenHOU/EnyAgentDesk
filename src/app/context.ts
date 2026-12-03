@@ -1,7 +1,8 @@
 /** Built-in prompt sections, role policies, and transcript projections for orchestrator and worker Sessions. */
 import { bundledSkills, promptFile } from './skill-files.ts'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-export { textPage } from './cards.ts'
+import { preview, textPage } from './cards.ts'
+export { textPage }
 
 /** Built-in host-delivery and tool-usage rules shared by all Sessions; a team may override them (`builtInParts`). */
 export const sharedPrompt = promptFile('shared')
@@ -28,4 +29,27 @@ export function transcriptEntry(event: SessionEvent) {
   if (event.type !== 'user/message' && event.type !== 'tool/result' && event.type !== 'assistant/message') return undefined
   const message = event.type === 'user/message' ? event.data : event.data.message
   return { type: event.type, message: { role: message.role, content: message.content.filter(block => block.type !== 'reasoning') } }
+}
+
+/** Bounded preview and size estimate for a transcript event without joining or stringifying multi-megabyte payloads. */
+export function transcriptSummary(event: SessionEvent, maxPreviewChars: number): {
+  type: 'user/message' | 'tool/result' | 'assistant/message'; preview: string; chars: number
+} | undefined {
+  if (event.type !== 'user/message' && event.type !== 'tool/result' && event.type !== 'assistant/message') return undefined
+  const message = event.type === 'user/message' ? event.data : event.data.message
+  const parts: string[] = []
+  let prefixChars = 0, rawChars = 0, blockCount = 0
+  for (const block of message.content) {
+    if (block.type === 'reasoning') continue
+    blockCount++
+    const part = block.type === 'text' ? block.text : `[${block.type}]`
+    rawChars += part.length
+    if (prefixChars < 4096) {
+      const slice = part.slice(0, 4096 - prefixChars)
+      parts.push(slice)
+      prefixChars += slice.length
+    }
+  }
+  const chars = rawChars <= 2048 ? JSON.stringify(transcriptEntry(event)).length : rawChars + blockCount * 24 + 48
+  return { type: event.type, preview: preview(parts.join(' ')).slice(0, maxPreviewChars), chars }
 }

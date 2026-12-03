@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.15 (2026-12-03)
+
+- Unblock Main conversation rotation above 1 MB by running native compaction first and falling back to an explicitly marked newest-turn window that preserves any compaction checkpoint summary and the full archived transcript URI; share one root-scoped `AgentDelivery` listener set with clean disposal, and bound session/transcript reads with `O(1)` sequence lookup and `TextCache` pagination. (#392)
+- Reuse a single persistent read-only SQLite Worker across workspace views with 30-second idle recycling and bounded Source access IPC waits, cache `Settings` snapshots by revision, and upgrade SQLite Schema `16 -> 17` (`kv_production_unresolved`, `kv_matter_member_of`, `kv_matter_event_of`) to eliminate `LIKE` full-table scans, N+1 loops, and repeated receipt deserializations. (#417)
+- Defer startup `Engine` evaluation, `ProductionTriage` maintenance, and `AutomaticTriage` recovery/dispatch while configured enabled Source plugins finish registering on startup, resuming automatically upon registration instead of falsely marking active items `blocked`. (#231)
+
+Upgrade note: migrates `orchestrator.sqlite` from Schema 16 to Schema 17 on startup (~1 second on a 320 MB database). Take a physical backup of `orchestrator.sqlite` (including `-wal`) before activating `0.9.15`; code-only downgrade to `0.9.14` or earlier is refused once migrated.
+
 ## 0.9.14 (2026-12-03)
 
 - Omit the excluded private export test entry when syncing `docs/007-architecture.md` into the public snapshot, and use `pnpm check:native` for local Windows package preparation while full Linux/Windows/verify gates govern public promotion.

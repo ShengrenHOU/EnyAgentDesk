@@ -122,9 +122,9 @@ function lineMembers(repo: LineReadRepo, line: LineRecord): Ticket[] {
   return line.tickets.flatMap(id => repo.tickets.get(id) ?? [])
 }
 function stageOf(ticket: Ticket): TicketStage { return ticketStage(ticket) }
-function ticketView(repo: LineReadRepo, ticket: Ticket): LineTicketView {
+function ticketView(repo: LineReadRepo, ticket: Ticket, knownLine?: LineRecord | null): LineTicketView {
   const report = latestReport(ticket)
-  const line = findLineOf(repo, ticket.id)
+  const line = knownLine === undefined ? findLineOf(repo, ticket.id) : (knownLine ?? undefined)
   return { ...stageOf(ticket), id: ticket.id, title: ticket.title, createdAt: ticket.createdAt, updatedAt: ticket.updatedAt,
     ...(ticket.priority ? { priority: ticket.priority } : {}), ...(ticket.ended ? { ended: ticket.ended } : {}),
     ...(report ? { report: { state: report.state, summary: preview(report.summary, 600), at: report.at,
@@ -160,7 +160,7 @@ export function detail(repo: LineReadRepo, id: string, now = new Date()): LineDe
   const line = readLine(repo, id)
   if (!line) return undefined
   const members = lineMembers(repo, line).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
-  return { ...summary(repo, line, now), tickets: members.map(ticket => ticketView(repo, ticket)),
+  return { ...summary(repo, line, now), tickets: members.map(ticket => ticketView(repo, ticket, line)),
     judgements: line.judgements }
 }
 export function linesView(repo: LineReadRepo, now = new Date()): LinesView {
@@ -209,8 +209,10 @@ export function search(repo: LineReadRepo, query: string, limit = 8, now = new D
     .map(item => item.summary)
     .sort((a, b) => (a.status === b.status ? 0 : a.status === 'open' ? -1 : 1) || b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, bounded(limit))
+  const byTicket = new Map<string, LineRecord>()
+  if (words.length) for (const { line } of summaries) for (const ticketId of line.tickets) byTicket.set(ticketId, line)
   const tickets = words.length ? repo.tickets.list().filter(ticket => matches(ticketHaystack(ticket), words))
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 10).map(ticket => ticketView(repo, ticket)) : []
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 10).map(ticket => ticketView(repo, ticket, byTicket.get(ticket.id) ?? null)) : []
   return { query, lines, tickets }
 }
 function requireLine(repo: LineReadRepo, id: string): LineRecord {

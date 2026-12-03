@@ -26,5 +26,21 @@ try {
     worker.once('exit', code => { if (code === 0) resolve(value); else reject(new Error(`Built read worker exited (${code})`)) })
   })
   assert.deepEqual(result, { ok: true, value: { received: 0, filtered: 0, triggers: 0, judged: 0, accepted: 0, dropped: 0 } })
+  const pooled = new Worker(join(directory, 'read-worker.mjs'), { workerData: { path, persistent: true }, env: {}, execArgv: [] })
+  const pooledResult = await new Promise((resolve, reject) => {
+    const frames = []
+    pooled.on('message', frame => {
+      frames.push(frame)
+      if (frames.length === 1) pooled.postMessage({ type: 'run', id: 2, kind: 'stats', at: Date.now() })
+      else if (frames.length === 2) pooled.postMessage({ type: 'close' })
+    })
+    pooled.once('error', reject)
+    pooled.once('exit', code => { if (code === 0) resolve(frames); else reject(new Error(`Pooled read worker exited (${code})`)) })
+    pooled.postMessage({ type: 'run', id: 1, kind: 'stats', at: Date.now() })
+  })
+  assert.equal(pooledResult.length, 2)
+  assert.equal(pooledResult[0].id, 1)
+  assert.equal(pooledResult[1].id, 2)
+  assert.equal(pooledResult[1].ok, true)
   console.log('Built read worker passed with only its declared runtime dependency')
 } finally { rmSync(directory, { recursive: true, force: true }) }

@@ -120,11 +120,11 @@ export class SourceRegistry implements SourceScope {
     return { threads: [...new Set(found.flatMap(item => item.threads))], terms: [...new Set(found.flatMap(item => item.terms))] }
   }
   /** Resolves IM evidence only while its installed Source is enabled and still listens to this exact record. */
-  imEvidence(trigger: Trigger) {
+  imEvidence(trigger: Trigger, settings = this.settings()) {
     const kind = this.kinds.get(trigger.source)
     if (!kind?.imEvidence) return undefined
-    const instance = this.resolve(kind, this.settings().sources[kind.kind])
-    if (!instance.enabled || !this.scope(trigger).listened) return undefined
+    const instance = this.resolve(kind, settings.sources[kind.kind])
+    if (!instance.enabled || !this.scope(trigger, settings).listened) return undefined
     const evidence = kind.imEvidence(trigger, instance.config)
     return evidence ? { ...evidence, configuration: JSON.stringify(instance.config) } : undefined
   }
@@ -142,10 +142,10 @@ export class SourceRegistry implements SourceScope {
     }
   }
   /** Read display context only while the native evidence remains in current scope. */
-  imHeader(trigger: Trigger) {
-    if (!this.imEvidence(trigger)) throw new Error('IM header source is unavailable or outside scope')
+  imHeader(trigger: Trigger, settings = this.settings()) {
+    if (!this.imEvidence(trigger, settings)) throw new Error('IM header source is unavailable or outside scope')
     const kind = this.kinds.get(trigger.source)!
-    return kind.imHeader?.(trigger, this.resolve(kind, this.settings().sources[kind.kind]).config) ?? { at: trigger.at }
+    return kind.imHeader?.(trigger, this.resolve(kind, settings.sources[kind.kind]).config) ?? { at: trigger.at }
   }
   /** Captures an exact source/identity/configuration fence, not a permission to reuse stale configuration. */
   imContext(trigger: Trigger, commands: Commands): ImContextReader {

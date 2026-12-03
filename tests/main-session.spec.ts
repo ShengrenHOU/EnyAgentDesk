@@ -4,7 +4,7 @@ import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { expect, it, vi } from 'vitest'
 import { KV } from '../src/kv.ts'
-import { MAIN_SEGMENT_EVENTS } from '../src/app/main-sessions.ts'
+import { MAIN_SEGMENT_EVENTS, MAX_HANDOFF_BYTES } from '../src/app/main-sessions.ts'
 import { followupSchedule, type HostSchedule, type NativeReminder } from '../src/app/host-schedule.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 
@@ -339,5 +339,83 @@ it('rotates again and retires later segments while a historical view keeps the f
     expect(host.workspaceRegistry.archivedSessionIds).not.toContain(first.id)
     expect(host.workspaceRegistry.archivedSessionIds).toContain(second.id)
     expect((await host.schedule.catalog()).find(item => item.id === reminder.id)?.target).toEqual({ kind: 'session', sessionId: host.runtime.masterId })
+  } finally { await host.stop() }
+})
+
+it('runs native compaction before rotation when visible conversation exceeds 1 MB', async () => {
+  const host = await startRuntime()
+  try {
+    const previous = largeMain(host)
+    let compacted = false
+    const oversized = Array.from({ length: 120 }, (_, i) => createUserMessage({ source: { kind: 'user' },
+      content: [{ type: 'text', text: `Turn ${i}: ${'主对话历史上下文 '.repeat(400)}` }] }))
+    const summarized = [
+      createUserMessage({ source: { kind: 'compact-checkpoint', compactionId: 'c-1' } as never,
+        content: [{ type: 'text', text: 'Compacted summary of turns 0..118' }] }),
+      createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Latest turn 119' }] }),
+    ]
+    vi.spyOn(previous.session, 'deriveMessages').mockImplementation(() => compacted ? summarized : oversized)
+    const compactNow = vi.fn(async () => { compacted = true; return { compactionId: 'c-1' } })
+    previous.ctx.reflect.provide('compaction', { compactNow })
+    host.runtime.mainSessions.maintain(); await host.runtime.idle()
+    expect(compactNow).toHaveBeenCalledOnce()
+    expect(host.runtime.masterId).not.toBe(previous.id)
+    expect(host.runtime.health.mainRotate?.state).toBe('ready')
+    const next = host.ctx.agents.get(host.runtime.masterId as SessionId)!
+    const payload = JSON.parse(vi.mocked(next.inject).mock.calls[0]![0].content
+      .filter(block => block.type === 'text').map(block => block.text).join('')) as Record<string, unknown>
+    expect(payload).toMatchObject({ kind: 'main_segment_handoff', previousSessionId: previous.id,
+      conversation: [{ text: 'Compacted summary of turns 0..118' }, { text: 'Latest turn 119' }] })
+    expect(payload).not.toHaveProperty('partial')
+  } finally { await host.stop() }
+})
+
+it('falls back to a bounded <= 1 MB newest-turn handoff window instead of wedging rotation when > 1 MB remains', async () => {
+  const host = await startRuntime()
+  try {
+    const previous = largeMain(host)
+    const checkpoint = createUserMessage({ source: { kind: 'compact-checkpoint', compactionId: 'c-0' } as never,
+      content: [{ type: 'text', text: 'Checkpoint head summary that must stay anchored' }] })
+    const middle = Array.from({ length: 80 }, (_, i) => createUserMessage({ source: { kind: 'user' },
+      content: [{ type: 'text', text: `Turn ${i}: ${'历史长段落😀'.repeat(900)}` }] }))
+    const giantTail = createUserMessage({ source: { kind: 'user' },
+      content: [{ type: 'text', text: `Newest oversized message: ${'尾部超长内容🚀'.repeat(16_000)}` }] })
+    vi.spyOn(previous.session, 'deriveMessages').mockReturnValue([checkpoint, ...middle, giantTail])
+    const compactNow = vi.fn(async () => null)
+    previous.ctx.reflect.provide('compaction', { compactNow })
+    host.runtime.mainSessions.maintain(); await host.runtime.idle()
+    expect(compactNow).toHaveBeenCalledOnce()
+    expect(host.runtime.masterId).not.toBe(previous.id)
+    expect(host.runtime.health.mainRotate?.state).toBe('ready')
+    const next = host.ctx.agents.get(host.runtime.masterId as SessionId)!
+    const raw = vi.mocked(next.inject).mock.calls[0]![0].content
+      .filter(block => block.type === 'text').map(block => block.text).join('')
+    expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(MAX_HANDOFF_BYTES)
+    const payload = JSON.parse(raw) as { partial: boolean; omittedMessages: number; history: string; conversation: { text: string }[] }
+    expect(payload.partial).toBe(true)
+    expect(payload.omittedMessages).toBeGreaterThan(0)
+    expect(payload.history).toBe(`conversation/history/${previous.id}`)
+    expect(payload.conversation[0]?.text).toBe('Checkpoint head summary that must stay anchored')
+    expect(payload.conversation.at(-1)?.text).toContain('Newest oversized message:')
+    expect(payload.conversation.at(-1)?.text).toContain(`read conversation/history/${previous.id}`)
+  } finally { await host.stop() }
+})
+
+it('defers rotation cleanly if owner input arrives during pre-rotation native compaction', async () => {
+  const host = await startRuntime()
+  try {
+    const previous = largeMain(host)
+    vi.spyOn(previous.session, 'deriveMessages').mockReturnValue(Array.from({ length: 120 }, (_, i) =>
+      createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: `Turn ${i}: ${'长文本 '.repeat(1200)}` }] })))
+    const compactNow = vi.fn(async () => {
+      host.agents.get(previous.id)!.inbox.nextTurn.push(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'New owner input' }] }))
+      return null
+    })
+    previous.ctx.reflect.provide('compaction', { compactNow })
+    host.runtime.mainSessions.maintain(); await host.runtime.idle()
+    expect(compactNow).toHaveBeenCalledOnce()
+    expect(host.runtime.masterId).toBe(previous.id)
+    expect(host.runtime.effects.pending('mainRotate')).toBe(true)
+    expect(host.runtime.health.mainRotate?.state).toBe('ready')
   } finally { await host.stop() }
 })

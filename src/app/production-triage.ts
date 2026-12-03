@@ -57,6 +57,7 @@ interface Host {
   store: Store; engine: Engine; handoffs: TriageHandoffs
   effects: Pick<Effects, 'enqueue' | 'enqueueAt' | 'handle' | 'cancel'>
   evidence(trigger: Trigger): (ImEvidence & { configuration: string }) | undefined
+  sourcePending?(source: string): boolean
   context(trigger: Trigger): ImContextReader
   header?(trigger: Trigger): ImMessageHeader
   enabled(): boolean; automaticEnabled?(): boolean; paused(): boolean; policy(): string; prompt(): string
@@ -90,8 +91,16 @@ export class ProductionTriage {
   private settingsFingerprint() { return hash({ ...this.host.store.settings(), paused: false }) }
   private revision() { return this.host.store.get(KV.settings.revision) ?? 0 }
   activeCount() { return Number(this.host.store.db.prepare("SELECT COUNT(*) AS n FROM kv WHERE production_state IN ('preparing', 'awaiting')").get()!.n) }
+  private sourcesPending(batch: Pick<ProductionBatch, 'inputs'>): boolean {
+    return batch.inputs.some(input => {
+      const trigger = this.host.store.triggers.get(input.triggerId)
+      return !!trigger && !!this.host.sourcePending?.(trigger.source)
+    })
+  }
   private resolve(id: string): Input {
-    const trigger = this.host.store.triggers.get(id), evidence = trigger && this.host.evidence(trigger)
+    const trigger = this.host.store.triggers.get(id)
+    if (trigger && this.host.sourcePending?.(trigger.source)) throw new Later(`Source ${trigger.source} registration is pending`)
+    const evidence = trigger && this.host.evidence(trigger)
     if (!trigger || !evidence || ![evidence.provider, evidence.account, evidence.conversation, evidence.message, evidence.version, evidence.configuration].every(Boolean)) throw new Error('IM source evidence unavailable')
     const { configuration: _configuration, ...identity } = evidence
     return { triggerId: id, triggerFingerprint: hash(trigger), fingerprint: hash({ trigger, evidence }), identity, text: trigger.text.slice(0, 4000), partial: evidence.partial || trigger.text.length > 4000 }
@@ -333,15 +342,22 @@ export class ProductionTriage {
   }
   /** Validates generated notices before inbox cleanup and immediately before model-step admission. */
   noticeCurrent(id: string, generation: number) {
-    try { return this.validate(id, generation, true).state === 'awaiting' } catch { return false }
+    try { return this.validate(id, generation, true).state === 'awaiting' }
+    catch (error) {
+      if (!(error instanceof Later)) return false
+      const batch = this.host.store.get(batches(id))
+      return batch?.generation === generation && batch.state === 'awaiting'
+    }
   }
   /** Restore unfinished delivery through the existing effect without extending its deadline. */
   resume(): void {
     this.maintain()
-    const rows = this.host.store.db.prepare("SELECT value FROM kv WHERE production_state = 'awaiting'").all()
+    const rows = this.host.store.db.prepare("SELECT value FROM kv WHERE production_state IN ('queued', 'preparing', 'awaiting')").all()
     for (const row of rows) {
       const batch: ProductionBatch = JSON.parse(String(row.value))
-      if (this.noticeCurrent(batch.id, batch.generation)) this.host.effects.enqueue('triageAssessment', batch.id, { generation: batch.generation })
+      if (batch.state !== 'awaiting' || this.noticeCurrent(batch.id, batch.generation)) {
+        this.host.effects.enqueue('triageAssessment', batch.id, { generation: batch.generation })
+      }
     }
   }
   /** Periodic durable deadline/pause reconciliation; absent consumption evidence never starts the clock. */
@@ -349,7 +365,7 @@ export class ProductionTriage {
     const ids = only ? [only] : this.host.store.db.prepare("SELECT json_extract(value, '$.id') AS id FROM kv WHERE production_state = 'awaiting'").all().map(row => String(row.id))
     for (const id of ids) this.host.store.atomic(() => {
       const batch = this.saved(id), now = this.now(), before = JSON.stringify(this.saved(id))
-      if (this.host.paused() || (batch.automatic && !this.host.automaticEnabled?.())) {
+      if (this.host.paused() || (batch.automatic && !this.host.automaticEnabled?.()) || this.sourcesPending(batch)) {
         if (batch.consumedAt && !batch.pausedAt) { batch.pausedAt = now; batch.updatedAt = now; this.host.store.set(batches(id), batch) }
         this.host.effects.cancel('triageDeadline', id)
         return
@@ -552,54 +568,73 @@ export function productionOverview(store: Store, evidence?: Host['evidence'], pa
     oldestAt: null as string | null }
   const unresolvedIds = new Set<string>()
   const receiptKey = page.id === undefined ? null : `triage-production:${page.id}`
-  // Read only summary metadata across the complete history; never publish source text in aggregate diagnostics.
-  const summaries = store.db.prepare(`SELECT json_extract(value, '$.id') AS id, json_extract(value, '$.owner') AS owner,
-    json_extract(value, '$.ownerGeneration') AS ownerGeneration, json_extract(value, '$.state') AS state,
-    json_extract(value, '$.createdAt') AS createdAt,
-    (SELECT json_group_array(json_extract(i.value, '$.triggerId')) FROM json_each(kv.value, '$.inputs') i) AS ids,
-    (SELECT json_group_object(json_extract(i.value, '$.triggerId'), json_extract(i.value, '$.kind')) FROM json_each(kv.value, '$.result.items') i) AS kinds
-    FROM kv WHERE key LIKE 'triage-production:%' AND (? IS NULL OR key = ?)`).all(receiptKey, receiptKey)
+  const totalCount = Number(store.db.prepare("SELECT COUNT(*) AS n FROM kv WHERE key >= 'triage-production:' AND key < 'triage-production;' AND (? IS NULL OR key = ?)").get(receiptKey, receiptKey)!.n)
+  // Read only summary metadata across candidate unresolved batches; never publish source text in aggregate diagnostics.
+  const summaries = store.db.prepare(`WITH candidates AS MATERIALIZED (
+    SELECT value ->> '$.id' AS id, value ->> '$.owner' AS owner, CAST(value ->> '$.ownerGeneration' AS INTEGER) AS ownerGeneration,
+      value ->> '$.state' AS state, value ->> '$.createdAt' AS createdAt, value -> '$.inputs' AS inputs,
+      CASE WHEN value ->> '$.state' = 'completed'
+        THEN (SELECT json_group_object(json_extract(r.value, '$.triggerId'), json_extract(r.value, '$.kind')) FROM json_each(kv.value, '$.result.items') r)
+      END AS kinds
+    FROM kv WHERE production_unresolved IS NOT NULL AND production_unresolved = 1 AND (? IS NULL OR key = ?)
+  )
+  SELECT c.id AS id, c.state AS state, c.kinds AS kinds, d.id AS triggerId, COALESCE(t.at, c.createdAt) AS at
+  FROM candidates c
+  JOIN json_each(c.inputs) i
+  JOIN disposition d ON d.id = i.value ->> '$.triggerId'
+  LEFT JOIN trigger t ON t.id = d.id
+  WHERE d.value ->> '$.triage.batchId' = c.id
+    AND d.value ->> '$.triage.owner' = c.owner
+    AND CAST(d.value ->> '$.triage.generation' AS INTEGER) = c.ownerGeneration`).all(receiptKey, receiptKey)
+  const parsedKinds = new Map<string, Record<string, string>>()
   for (const row of summaries) {
-    const owner = { id: String(row.id), owner: String(row.owner), ownerGeneration: Number(row.ownerGeneration) }
-    const kinds = JSON.parse(String(row.kinds)) as Record<string, string>
-    let count = 0
-    for (const triggerId of JSON.parse(String(row.ids)) as string[]) {
-      if (!current(owner, triggerId)) continue
-      const kind = String(row.state) === 'completed' ? kinds[triggerId] : String(row.state)
-      if (!['queued', 'preparing', 'awaiting', 'blocked', 'unknown', 'suggested_action'].includes(kind ?? '')) continue
-      unresolved[kind as 'queued' | 'preparing' | 'awaiting' | 'blocked' | 'unknown' | 'suggested_action']++; unresolved.messages++; count++
-      const at = store.triggers.get(triggerId)?.at ?? String(row.createdAt)
-      if (!unresolved.oldestAt || at < unresolved.oldestAt) unresolved.oldestAt = at
+    const id = String(row.id), state = String(row.state), triggerId = String(row.triggerId)
+    let kind: string | undefined = state
+    if (state === 'completed') {
+      let map = parsedKinds.get(id)
+      if (!map) { map = row.kinds ? JSON.parse(String(row.kinds)) as Record<string, string> : {}; parsedKinds.set(id, map) }
+      kind = map[triggerId]
     }
-    if (count) { unresolved.groups++; unresolvedIds.add(owner.id) }
+    if (!['queued', 'preparing', 'awaiting', 'blocked', 'unknown', 'suggested_action'].includes(kind ?? '')) continue
+    unresolved[kind as 'queued' | 'preparing' | 'awaiting' | 'blocked' | 'unknown' | 'suggested_action']++
+    unresolved.messages++
+    unresolvedIds.add(id)
+    const at = String(row.at)
+    if (!unresolved.oldestAt || at < unresolved.oldestAt) unresolved.oldestAt = at
   }
+  unresolved.groups = unresolvedIds.size
   const filter = page.unresolved ? JSON.stringify([...unresolvedIds]) : null
-  const rows = store.db.prepare(`SELECT rowid AS cursor, value FROM kv WHERE key LIKE 'triage-production:%' AND rowid < ?
+  const rows = store.db.prepare(`SELECT rowid AS cursor, value FROM kv WHERE key >= 'triage-production:' AND key < 'triage-production;' AND rowid < ?
     AND (? IS NULL OR key IN (SELECT 'triage-production:' || value FROM json_each(?)))
     AND (? IS NULL OR key = ?) ORDER BY rowid DESC LIMIT ?`)
     .all(page.before ?? Number.MAX_SAFE_INTEGER, filter, filter, receiptKey, receiptKey, limit + 1)
   const hasMore = rows.length > limit, selected = rows.slice(0, limit)
   const projection = new TriageMatters(store, evidence ?? (() => undefined)), readableReceipts = new Map<string, boolean>()
-  return { limited: hasMore, total: page.unresolved ? unresolvedIds.size : summaries.length, unresolved,
+  const triggers = new Map<string, Trigger | undefined>()
+  const readTrigger = (triggerId: string) => {
+    if (triggers.has(triggerId)) return triggers.get(triggerId)
+    const trigger = store.triggers.get(triggerId)
+    triggers.set(triggerId, trigger)
+    return trigger
+  }
+  return { limited: hasMore, total: page.unresolved ? unresolvedIds.size : totalCount, unresolved,
     nextBefore: hasMore ? Number(selected.at(-1)!.cursor) : null,
     groups: selected.map(row => {
     const batch = JSON.parse(String(row.value)) as ProductionBatch
-    const readable = projection.receiptReadable(batch, readableReceipts) && batch.inputs.every(input => {
-      const trigger = store.triggers.get(input.triggerId), current = trigger && evidence?.(trigger)
-      return !!current && input.fingerprint === hash({ trigger, evidence: current })
-    })
+    const readable = !!evidence && projection.receiptReadable(batch, readableReceipts)
     const currentIds = new Set(batch.inputs.filter(input => current(batch, input.triggerId)).map(input => input.triggerId))
+    const resultItems = readable && batch.result ? new Map(batch.result.items.map(item => [item.triggerId, item])) : undefined
     const readingHeader = (triggerId: string) => {
-      const trigger = readable && store.triggers.get(triggerId)
+      const trigger = readable && readTrigger(triggerId)
       return trigger ? header?.(trigger) : undefined
     }
     const items = batch.inputs.map(input => {
-      const messageHeader = readingHeader(input.triggerId)
+      const messageHeader = readingHeader(input.triggerId), item = resultItems?.get(input.triggerId)
       return { triggerId: input.triggerId, historical: !currentIds.has(input.triggerId),
         ...(messageHeader ? { header: messageHeader } : {}),
         ...(readable ? { sender: input.identity.sender, direction: input.identity.direction, provider: input.identity.provider } : {}),
-        kind: readable ? batch.result?.items.find(item => item.triggerId === input.triggerId)?.kind : undefined,
-        reason: readable ? batch.result?.items.find(item => item.triggerId === input.triggerId)?.reason : undefined,
+        kind: item?.kind,
+        reason: item?.reason,
         contextHash: batch.contexts[input.triggerId]?.manifest.hash, gaps: readable ? batch.contexts[input.triggerId]?.manifest.gaps ?? [] : [] }
     })
     const firstHeader = items[0]?.header
