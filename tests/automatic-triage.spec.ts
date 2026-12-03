@@ -376,3 +376,34 @@ it('lets operators isolate unavailable source owners without releasing them or b
   expect(automatic.status().owners[0]).toMatchObject({ state: 'blocked', recoverable: false })
   expect(store.triggers.disposition('a')!.triage).toBeDefined()
 })
+
+it('dismisses blocked automatic groups and blocked production batches without re-queuing historical inputs for Eval', async () => {
+  // 1) Create a blocked production batch (expired consumed deadline after exhausting automatic retries).
+  automatic.receive(make('prod-blocked', 'chatP'))
+  advance(); automatic.maintain(); await drain()
+  const prodBatch = rows()[0]!
+  store.set(`triage-production:${prodBatch.id}`, { ...prodBatch, state: 'blocked', problem: 'Timed out' })
+
+  // 2) Create a blocked automatic accumulation group (configuration changed before transfer).
+  automatic.receive(make('auto-blocked-1', 'chatA'))
+  automatic.receive(make('auto-blocked-2', 'chatA'))
+  configuration = 'changed'
+  advance(); automatic.maintain()
+  expect(automatic.status().owners).toMatchObject([{ state: 'blocked', messages: 2 }])
+  expect(store.triageHandoffStatus().blocked).toBeGreaterThan(0)
+
+  const dismissedAuto = automatic.dismissBlocked()
+  const dismissedProd = production.dismissBlocked()
+  expect(dismissedAuto).toEqual({ groups: 1, messages: 2 })
+  expect(dismissedProd).toEqual({ batches: 1, messages: 1 })
+  expect(store.triageHandoffStatus()).toMatchObject({ held: 0, blocked: 0 })
+  expect(productionOverview(store, evidence).unresolved.blocked).toBe(0)
+
+  // Dismissed historical messages never re-enter legacy Thread evaluation, while raw Trigger records remain stored.
+  engine.evaluateDue()
+  for (const id of ['prod-blocked', 'auto-blocked-1', 'auto-blocked-2']) {
+    expect(store.triggers.get(id)).toBeDefined()
+    expect(engine.candidate(id)).toBeUndefined()
+    expect(store.triggers.disposition(id)?.filtered).toEqual({ code: 'triageDismissed' })
+  }
+})

@@ -55,6 +55,9 @@ export class Engine {
   releaseFromTriage(inputs: HeldInput[], owner: string, generation: number): void {
     this.repo.atomic(() => { this.handoffs.release(inputs, owner, generation) })
   }
+  dismissFromTriage(inputs: HeldInput[], owner: string, generation: number): void {
+    this.repo.atomic(() => { this.handoffs.dismiss(inputs, owner, generation) })
+  }
 
   // Sources
 

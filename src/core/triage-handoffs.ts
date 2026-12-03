@@ -81,4 +81,19 @@ export class TriageHandoffs extends EnginePart {
       this.repo.threads.save(thread)
     }
   }
+  /** Settle held triage evidence without returning historical messages to legacy Thread evaluation. */
+  dismiss(inputs: HeldInput[], owner: string, generation: number): void {
+    this.validateOwner(owner, generation)
+    if (!inputs.length || inputs.length > 200 || new Set(inputs.map(input => input.triggerId)).size !== inputs.length) throw new Error('Choose 1..200 distinct held inputs')
+    for (const input of inputs) {
+      const held = this.repo.triggers.disposition(input.triggerId)?.triage
+      if (held?.phase) throw new Error('Production-owned evidence requires production dismissal; completed judgments remain fenced')
+      if (!held || held.owner !== owner || held.generation !== generation) throw new Error('Handoff owner or generation changed')
+    }
+    for (const input of inputs) {
+      const disposition = this.repo.triggers.disposition(input.triggerId)!
+      const { triage: _held, ...rest } = disposition
+      this.repo.triggers.saveDisposition(input.triggerId, { ...rest, filtered: rest.filtered ?? { code: 'triageDismissed' } })
+    }
+  }
 }

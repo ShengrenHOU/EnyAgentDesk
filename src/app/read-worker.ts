@@ -83,7 +83,15 @@ if ('persistent' in init) {
   const shutdown = () => {
     if (closed) return
     closed = true
-    try { store.close() } finally { init.access?.port.close(); channel.close() }
+    try { store.close() } finally {
+      if (init.access && init.access.signal.byteLength >= 8) {
+        const state = new Int32Array(init.access.signal)
+        Atomics.store(state, 1, 1)
+        Atomics.notify(state, 1)
+      }
+      init.access?.port.close()
+      channel.close()
+    }
   }
   channel.on('message', (raw: unknown) => {
     if (closed) return

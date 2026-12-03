@@ -555,6 +555,58 @@ export class ProductionTriage {
       this.host.effects.cancel('triageAssessment', id); this.host.handoffs.reconcile(batch.owner); this.host.store.afterCommit(() => { this.host.prune?.(); this.host.capacityChanged?.() }); return batch
     })
   }
+  /** Dismiss an unfinished batch without re-queuing historical inputs for legacy Thread evaluation. */
+  dismiss(id: string, generation: number) {
+    if (!this.host.enabled()) throw new Error('Production triage disabled')
+    return this.host.store.atomic(() => {
+      const batch = this.saved(id)
+      if (batch.generation !== generation || batch.state === 'completed') throw new Error('Completed or stale judgment cannot be dismissed')
+      if (batch.state === 'rolled_back') return batch
+      const owner = this.host.handoffs.read(batch.owner), ids = new Set(batch.inputs.map(input => input.triggerId))
+      for (const input of batch.inputs) {
+        const disposition = this.host.store.triggers.disposition(input.triggerId)
+        if (!disposition?.triage || disposition.triage.batchId !== id || disposition.triage.phase !== 'production') continue
+        if (batch.previous) { disposition.triage.phase = 'triaged'; disposition.triage.batchId = batch.previous }
+        else { delete disposition.triage.phase; delete disposition.triage.batchId }
+        this.host.store.triggers.saveDisposition(input.triggerId, disposition)
+      }
+      if (!batch.previous) {
+        const held = owner.inputs.filter(input => {
+          if (!ids.has(input.triggerId)) return false
+          const marker = this.host.store.triggers.disposition(input.triggerId)?.triage
+          return marker?.owner === batch.owner && marker.generation === batch.ownerGeneration && !marker.phase
+        })
+        if (held.length) this.host.engine.dismissFromTriage(held, batch.owner, batch.ownerGeneration)
+      }
+      batch.state = 'rolled_back'; delete batch.problem; batch.updatedAt = this.now(); this.host.store.set(batches(id), batch)
+      this.host.effects.cancel('triageDeadline', id)
+      this.host.effects.cancel('triageAssessment', id)
+      this.host.handoffs.reconcile(batch.owner)
+      this.host.store.afterCommit(() => { this.host.prune?.(); this.host.capacityChanged?.() })
+      return batch
+    })
+  }
+  /** Dismiss all blocked production batches in one atomic transaction without replaying historical inputs. */
+  dismissBlocked(): { batches: number; messages: number } {
+    if (!this.host.enabled()) throw new Error('Production triage disabled')
+    return this.host.store.atomic(() => {
+      const rows = this.host.store.db.prepare("SELECT value FROM kv WHERE production_state = 'blocked' ORDER BY rowid").all()
+      let dismissedBatches = 0, dismissedMessages = 0
+      for (const row of rows) {
+        const batch = JSON.parse(String(row.value)) as ProductionBatch
+        let activeMessages = 0
+        for (const input of batch.inputs) {
+          const marker = this.host.store.triggers.disposition(input.triggerId)?.triage
+          if (marker?.batchId === batch.id && marker.owner === batch.owner && marker.generation === batch.ownerGeneration && marker.phase === 'production') {
+            activeMessages++
+          }
+        }
+        this.dismiss(batch.id, batch.generation)
+        dismissedBatches++; dismissedMessages += activeMessages
+      }
+      return { batches: dismissedBatches, messages: dismissedMessages }
+    })
+  }
 }
 /** Read-only keyset-paginated judgments. Summary counts cover all current owners, not business completion. */
 export function productionOverview(store: Store, evidence?: Host['evidence'], page: { id?: string; before?: number; limit?: number; unresolved?: boolean } = {}, header?: Host['header']) {

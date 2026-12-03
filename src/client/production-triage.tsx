@@ -4,12 +4,13 @@ import type { productionOverview } from '../app/production-triage.ts'
 import { useHistoryPage } from './api.ts'
 import type { T } from './text.ts'
 type View = ReturnType<typeof productionOverview>
-export function ProductionJudgments({ view, t, loadPage, onDiscuss, onOpenLine, onRetry, onRecoverIntake, discussionDisabled = false }: {
+export function ProductionJudgments({ view, t, loadPage, onDiscuss, onOpenLine, onRetry, onRecoverIntake, onDismissBlocked, discussionDisabled = false }: {
   view: View; t: T; loadPage?: (before: number, unresolved?: boolean) => Promise<View>
   onDiscuss?: (id: string, generation: number) => void; discussionDisabled?: boolean
   onOpenLine?: (id: string) => void
   onRetry?: (id: string, generation: number) => Promise<void>
   onRecoverIntake?: () => Promise<string>
+  onDismissBlocked?: () => Promise<string>
 }) {
   const [recovery, setRecovery] = useState<{ pending: boolean; target: string; error?: string; message?: string }>()
   const [before, setBefore] = useState<number>()
@@ -40,8 +41,12 @@ export function ProductionJudgments({ view, t, loadPage, onDiscuss, onOpenLine, 
   return <section className="pw-section" aria-label={label('IM judgments', 'IM 分诊')}>
     <h2>{label('Information follow-up', '信息跟进')}</h2>
     <p className="pw-muted">{label('Review unfinished judgments and suggested follow-ups, then discuss their next step in the main conversation.', '查看尚待判断、补充或复核的信息，可沿原记录到主对话讨论下一步。')}</p>
-    {onRecoverIntake && <button type="button" className="dt-textlink" disabled={recovery?.pending}
-      onClick={() => void recover(label('Intake backlog', '分诊积压'), onRecoverIntake)}>{label('Recover an intake batch', '恢复一批分诊积压')}</button>}
+    {(onRecoverIntake || onDismissBlocked) && <div className="pw-actions">
+      {onRecoverIntake && <button type="button" className="dt-textlink" disabled={recovery?.pending}
+        onClick={() => void recover(label('Intake backlog', '分诊积压'), onRecoverIntake)}>{label('Recover an intake batch', '恢复一批分诊积压')}</button>}
+      {onDismissBlocked && <button type="button" className="dt-textlink" disabled={recovery?.pending}
+        onClick={() => void recover(label('Blocked backlog', '受阻积压'), onDismissBlocked)}>{label('Dismiss blocked backlog', '清空历史受阻积压')}</button>}
+    </div>}
     {recovery && <p role={recovery.error ? 'alert' : 'status'}>{recovery.target}: {recovery.pending
       ? label('Submitting recovery…', '正在提交恢复…') : recovery.error ?? recovery.message ?? label('Recovery received; judgment and business progress are not complete.', '已收到恢复请求；不代表判断或业务推进已完成。')}</p>}
     {loadPage && <div className="pw-actions">

@@ -372,8 +372,10 @@ export async function scanActivityRound(ctx: SourceContext, bindings: ActivitySo
         failures += previous.failures >= config.failuresBeforeError ? 1 : 0
         continue
       }
-      range = previous.pending ?? { start: new Date(previous.since ? Date.parse(previous.since) - config.overlapSeconds * 1000
-        : clock() - config.lookbackHours * 3600_000).toISOString(), end: new Date(clock()).toISOString() }
+      const lookbackFloor = clock() - config.lookbackHours * 3600_000
+      range = previous.pending ?? { start: new Date(previous.since
+        ? Math.max(Date.parse(previous.since) - config.overlapSeconds * 1000, lookbackFloor)
+        : lookbackFloor).toISOString(), end: new Date(clock()).toISOString() }
       const reader: ActivityReaderContext = { source: ctx, signal, consumerId: key(SOURCE, collection(config), activation(config), provider), assertActive,
         async emit(event) {
           assertActive()

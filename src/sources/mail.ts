@@ -312,7 +312,10 @@ export async function scanMailRound(ctx: SourceContext, binding: LarkUserBinding
         ? notifications.filter(event => typeof event.payload.mail_address === 'string' && mailboxKey(event.payload.mail_address) === effective)
         : []
       if (!reconcile && !incoming.length && !queuedBefore.length) continue
-      const since = previous.since ?? new Date(now.getTime() - config.initialLookbackHours * 3600_000).toISOString()
+      const lookbackFloor = now.getTime() - config.initialLookbackHours * 3600_000
+      const since = previous.since
+        ? new Date(Math.max(Date.parse(previous.since), lookbackFloor)).toISOString()
+        : new Date(lookbackFloor).toISOString()
       // Triage prints whole minutes; floor the cutoff so a message in the watermark's own minute is not skipped.
       const cutoff = Math.floor((Date.parse(since) - config.overlapSeconds * 1000) / 60_000) * 60_000
       const seen = new Set(previous.seen ?? [])

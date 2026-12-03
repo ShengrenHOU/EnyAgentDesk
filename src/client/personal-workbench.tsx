@@ -489,6 +489,13 @@ export function Workbench(props: Props) {
             ? `已提交恢复 ${owners.length} 组，不代表判断或业务已完成。${unavailable.length ? `当前读取范围内有 ${unavailable.length} 组来源或归属不可用，继续保留：${unavailable.join('；')}` : ''}`
             : `Recovery submitted for ${owners.length} groups; judgments and business work are not complete.${unavailable.length ? ` ${unavailable.length} unavailable owners in the inspected pages remain retained: ${unavailable.join('; ')}` : ''}`
         } : undefined}
+        onDismissBlocked={(state?.triageRecovery?.intake || state?.triageRecovery?.production) && ((state?.triageHandoff?.blocked ?? 0) > 0 || (judgments.data?.unresolved.blocked ?? 0) > 0) ? async () => {
+          const cleared = await call('POST triage/dismiss-blocked')
+          await reload()
+          return t('lang').startsWith('zh')
+            ? `已清空受阻积压（生产批次 ${cleared.productionBatches} 组／${cleared.productionMessages} 条，自动累积 ${cleared.automaticGroups} 组／${cleared.automaticMessages} 条），历史消息不再退回重跑。`
+            : `Dismissed blocked backlog (${cleared.productionBatches} production batches / ${cleared.productionMessages} messages, ${cleared.automaticGroups} intake groups / ${cleared.automaticMessages} messages) without replaying history.`
+        } : undefined}
         loadPage={(before, unresolved) => call('GET production-triage', { query: { before, unresolved } })}
         discussionDisabled={busy || !ready || !!reply && !!instruction.trim()}
         onDiscuss={(id, generation) => void discuss(`请用 orchestrator_read 读取 triage/receipt/${id}/${generation}，只读核对这组信息及原始来源。说明当前判断、未完成原因和已有工作线关联，结合证据建议下一步；已有事项沿原工作线继续讨论。若回执已变更，先读取 triage/receipts 获取当前引用。此请求用于核对与讨论，执行动作沿已有授权。`)} />}

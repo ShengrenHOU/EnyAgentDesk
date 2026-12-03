@@ -52,6 +52,7 @@ export class ReadJobs {
     private readonly idleMs = DEFAULT_IDLE_MS,
   ) {
     this.release = ctx.jobs.attachController('Superagent read views')
+    this.store.onClose(() => this.closeSync())
   }
   private ensureWorker(): LiveWorker {
     if (this.live && !this.live.terminated) {
@@ -59,7 +60,7 @@ export class ReadJobs {
       return this.live
     }
     const source = import.meta.url.endsWith('.ts')
-    const { port1, port2 } = new MessageChannel(), shared = new SharedArrayBuffer(4)
+    const { port1, port2 } = new MessageChannel(), shared = new SharedArrayBuffer(8)
     let worker: Worker
     try {
       worker = new Worker(new URL(source ? './read-worker.ts' : './read-worker.js', import.meta.url), {
@@ -231,7 +232,22 @@ export class ReadJobs {
     this.active.set(kind, { key, promise })
     return promise
   }
+  private closeSync(): void {
+    if (this.closed) return
+    const live = this.live
+    if (live && !live.terminated && Atomics.load(live.signal, 1) === 0) {
+      if (live.idleTimer) { clearTimeout(live.idleTimer); live.idleTimer = undefined }
+      Atomics.store(live.signal, 0, 1)
+      Atomics.notify(live.signal, 0)
+      try {
+        live.worker.postMessage({ type: 'close' })
+        if (!live.current) Atomics.wait(live.signal, 1, 0, 2_000)
+      } catch { /* worker already exiting */ }
+    }
+    void this.close()
+  }
   async close(): Promise<void> {
+    if (this.closed) return
     this.closed = true
     for (const stop of this.cancel) stop()
     await Promise.allSettled([...this.active.values()].map(current => current.promise))

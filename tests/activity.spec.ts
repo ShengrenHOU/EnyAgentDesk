@@ -666,3 +666,18 @@ it('exposes native IM identity and sender for generic shadow batching without br
   saveConfig(selected, false)
   expect(sources.imEvidence(feishu)).toBeUndefined()
 })
+
+it('clamps scan start to lookbackHours after a multi-day offline gap instead of replaying old history', async () => {
+  const selected = config({ lookbackHours: 24, overlapSeconds: 120, wechat: false, feishuDocuments: false })
+  saveConfig(selected)
+  const h = host()
+  vi.mocked(scanLarkMessages).mockResolvedValue(complete)
+  await h.scan()
+  // Simulate 5 days offline before restarting the workbench.
+  clock += 5 * 86_400_000
+  vi.mocked(scanLarkMessages).mockClear()
+  await h.scan()
+  const calledRange = vi.mocked(scanLarkMessages).mock.calls[0]![2]
+  expect(Date.parse(calledRange.start)).toBe(clock - 24 * 3_600_000)
+  expect(Date.parse(calledRange.end)).toBe(clock)
+})

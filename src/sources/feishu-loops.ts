@@ -146,6 +146,8 @@ async function chatNamesLoop(ctx: SourceContext, signal: AbortSignal): Promise<v
     await delay(60_000, undefined, { signal }).catch(() => {})
   }
 }
+const MAX_BACKFILL_MS = 24 * 3600_000
+
 async function backfillLoop(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   await ctx.ready
   if (!available(ctx)) { ctx.report('history', health('paused', 'feishuBotMissing')); return }
@@ -167,8 +169,9 @@ async function backfillLoop(ctx: SourceContext, signal: AbortSignal): Promise<vo
       const cursorKey = KV.feishu.history(chatId)
       const since = ctx.state.get(cursorKey)
       if (since === undefined) { ctx.state.set(cursorKey, started); continue }
+      const floor = new Date(Date.parse(started) - MAX_BACKFILL_MS).toISOString()
       try {
-        await backfillChat(ctx, chatId, direct, since, started, signal, tally)
+        await backfillChat(ctx, chatId, direct, since < floor ? floor : since, started, signal, tally)
         if (!signal.aborted) ctx.state.set(cursorKey, cursorAt(started))
       } catch (error) { if (!signal.aborted) errors.push(`${chatId}: ${String(error)}`) }
     }

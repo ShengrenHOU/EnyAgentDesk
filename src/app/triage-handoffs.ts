@@ -91,6 +91,20 @@ export class TriageHandoffs {
       return manifest
     })
   }
+  /** Explicit operator dismissal: clears held triage ownership without re-queuing historical inputs for Eval. */
+  dismiss(owner: string, generation: number) {
+    this.enabled()
+    return this.host.store.atomic(() => {
+      const manifest = this.host.store.get(manifests(owner))
+      if (!manifest || manifest.generation !== generation) throw new Error('Unknown owner or stale handoff generation')
+      if (manifest.state === 'released') return manifest
+      if (manifest.state === 'transferred') throw new Error('Production owns this manifest; use production dismissal for unfinished batches')
+      this.host.engine.dismissFromTriage(manifest.inputs, owner, generation)
+      manifest.state = 'released'; manifest.releasedAt = this.now()
+      this.host.store.set(manifests(owner), manifest)
+      return manifest
+    })
+  }
   /** Transfer only inside the production Store transaction; completed members never return to C1 release. */
   transferred(owner: string, generation: number) {
     const manifest = this.read(owner)

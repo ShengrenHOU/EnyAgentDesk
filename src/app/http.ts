@@ -40,8 +40,8 @@ import { readLine, linesView, MembershipConflict, reassign } from './lines.ts'
 import { ReadJobs } from './read-jobs.ts'
 
 export interface HttpHost {
-  readonly automaticTriage: Pick<AutomaticTriage, 'status' | 'recover'>
-  readonly productionTriage: Pick<ProductionTriage, 'retry'>
+  readonly automaticTriage: Pick<AutomaticTriage, 'status' | 'recover' | 'dismissBlocked'>
+  readonly productionTriage: Pick<ProductionTriage, 'retry' | 'dismissBlocked'>
   continueStopped?(id: string, instruction: string): { continued: true; ticketId: string; executor: 'dsh' }
   readonly store: Store
   /** Feishu message links resolved since startup, used by search to match AppLink URLs. */
@@ -211,6 +211,14 @@ function routes(runtime: HttpHost, read: ReadJobs['run']): Routes {
       const result = runtime.productionTriage.retry(params.id, generation)
       runtime.requestPass()
       return { id: result.id, generation: result.generation, state: result.state }
+    },
+    'POST triage/dismiss-blocked': () => {
+      if (!runtime.machine.triageHandoff && !runtime.machine.triageProduction) throw new RouteError(400, 'Triage recovery is disabled')
+      const automatic = runtime.machine.triageHandoff ? runtime.automaticTriage.dismissBlocked() : { groups: 0, messages: 0 }
+      const production = runtime.machine.triageProduction ? runtime.productionTriage.dismissBlocked() : { batches: 0, messages: 0 }
+      runtime.requestPass()
+      return { automaticGroups: automatic.groups, automaticMessages: automatic.messages,
+        productionBatches: production.batches, productionMessages: production.messages }
     },
     'GET followups': () => runtime.followups.pending(),
     'GET followups/automations': () => runtime.followups.automations(),

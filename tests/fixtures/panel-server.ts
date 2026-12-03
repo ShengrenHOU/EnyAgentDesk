@@ -319,6 +319,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET automatic-triage': { query: ['after'], answer: () => ({ owners: [], next: null, enabled: false, historical: false, scan: undefined, groups: [], contextComplete: false }) },
   'POST automatic-triage/recover': { body: true, answer: () => { throw new Refusal(400, { error: 'Triage handoff is disabled in this fixture' }) } },
   'POST production-triage/:id/retry': { body: true, answer: () => { throw new Refusal(400, { error: 'Production triage is disabled in this fixture' }) } },
+  'POST triage/dismiss-blocked': { answer: () => ({ automaticGroups: 0, automaticMessages: 0, productionBatches: 0, productionMessages: 0 }) },
   'GET state': { answer: stateView },
   'GET overview': { answer: overviewView },
   'GET owner-desk': { answer: deskView },

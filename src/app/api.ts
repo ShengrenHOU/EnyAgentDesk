@@ -30,8 +30,9 @@ export interface Api {
   'GET workbench': { response: ReturnType<typeof import('./views/overview.ts').workbenchView> }
   'GET source-health': { response: ReturnType<typeof import('./views/sources.ts').sourcesHealth> }
   'GET automatic-triage': { query?: { after?: number }; response: ReturnType<AutomaticTriage['status']> }
-  'POST automatic-triage/recover': { body: { owners: Parameters<AutomaticTriage['recover']>[0]; action: 'retry' | 'release' }; response: ReturnType<AutomaticTriage['recover']> }
+  'POST automatic-triage/recover': { body: { owners: Parameters<AutomaticTriage['recover']>[0]; action: 'retry' | 'release' | 'dismiss' }; response: ReturnType<AutomaticTriage['recover']> }
   'POST production-triage/:id/retry': { body: { generation: number }; response: Pick<ReturnType<ProductionTriage['retry']>, 'id' | 'generation' | 'state'> }
+  'POST triage/dismiss-blocked': { response: { automaticGroups: number; automaticMessages: number; productionBatches: number; productionMessages: number } }
   'GET state': { response: StateView }
   'GET production-triage': { query?: { before?: number; limit?: number; unresolved?: boolean }; response: ReturnType<typeof productionOverview> }
   'GET triage-matters': { query?: { before?: number; limit?: number; active?: boolean }; response: ReturnType<TriageMatters['overview']> }

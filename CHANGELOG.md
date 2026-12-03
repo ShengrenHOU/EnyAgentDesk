@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.16 (2026-12-04)
+
+- Clamp saved `activity`, `mail`, and Feishu history watermarks against each Source's configured lookback horizon so restarting after multi-day or multi-week downtime never replays old history or stalls `mail` on its per-poll page budget. (#426)
+- Support explicit non-replaying dismissal of blocked automatic-triage accumulation groups and blocked production-triage batches (`POST /orchestrator/api/triage/dismiss-blocked` and panel control) without returning historical messages to legacy Thread evaluation, and synchronously release the persistent read-only SQLite Worker handle on `Store.close()`. (#426)
+
+Upgrade note: no schema, dependency, source-scope or execution-permission change from 0.9.15 (upgrades directly from 0.9.14 or earlier still run the Schema `16 -> 17` migration described in 0.9.15).
+
 ## 0.9.15 (2026-12-03)
 
 - Unblock Main conversation rotation above 1 MB by running native compaction first and falling back to an explicitly marked newest-turn window that preserves any compaction checkpoint summary and the full archived transcript URI; share one root-scoped `AgentDelivery` listener set with clean disposal, and bound session/transcript reads with `O(1)` sequence lookup and `TextCache` pagination. (#392)

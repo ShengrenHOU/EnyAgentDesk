@@ -11,7 +11,7 @@ import type { ProductionTriage } from './production-triage.ts'
 import { imScope, observeImEvidence } from './im-evidence-revisions.ts'
 import { Later, type Effects } from './effects.ts'
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
-export const AutomaticRecoverySchema = z.object({ owners: z.array(z.object({ owner: z.string().min(1), generation: z.number().int().positive() }).strict()).min(1).max(20), action: z.enum(['retry','release']) }).strict()
+export const AutomaticRecoverySchema = z.object({ owners: z.array(z.object({ owner: z.string().min(1), generation: z.number().int().positive() }).strict()).min(1).max(20), action: z.enum(['retry','release','dismiss']) }).strict()
 type Lane = 'live' | 'historical'
 interface Group {
   owner: string; scope: string; source: string; lane: Lane; state: 'open' | 'sealed' | 'transferred' | 'blocked' | 'released'
@@ -230,12 +230,13 @@ export class AutomaticTriage {
     })
   }
   /** Explicit bounded operator recovery, never an automatic reclassification or source acknowledgment. */
-  recover(owners: { owner: string; generation: number }[], action: 'retry' | 'release') {
+  recover(owners: { owner: string; generation: number }[], action: 'retry' | 'release' | 'dismiss') {
     if (!owners.length || owners.length > 20 || new Set(owners.map(item => item.owner)).size !== owners.length) throw new Error('Choose 1..20 distinct owners')
     return this.host.store.atomic(() => { this.host.store.afterCommit(() => this.requestDispatch()); return owners.map(({ owner, generation }) => {
       const { store, handoffs } = this.host, group = store.get(groups(owner)), manifest = handoffs.read(owner)
       if (!group || manifest.generation !== generation || manifest.state !== 'held' || !['open', 'sealed', 'blocked'].includes(group.state)) throw new Error('Owner is not an unfinished accumulation; use production recovery if transferred')
       if (action === 'release') { handoffs.release(owner, generation); group.state = 'released' }
+      else if (action === 'dismiss') { handoffs.dismiss(owner, generation); group.state = 'released'; delete group.problem; delete group.blockedAt }
       else {
         if (!this.retryAvailable(group, generation)) throw new Error('Source or exclusive owner is unavailable')
         group.fingerprint = this.snapshot(group.ids); group.fingerprintVersion = 2; group.state = 'sealed'; delete group.problem; delete group.blockedAt
@@ -243,6 +244,23 @@ export class AutomaticTriage {
       store.set(groups(owner), group)
       return { owner, generation, state: group.state, messages: group.ids.length }
     }) })
+  }
+  /** Dismiss all blocked accumulation groups without returning historical messages to Thread evaluation. */
+  dismissBlocked(): { groups: number; messages: number } {
+    return this.host.store.atomic(() => {
+      const { store, handoffs } = this.host
+      const rows = store.db.prepare("SELECT value FROM kv WHERE accumulation_state = 'blocked' ORDER BY rowid").all()
+      let dismissedGroups = 0, dismissedMessages = 0
+      for (const row of rows) {
+        const group = JSON.parse(String(row.value)) as Group
+        const manifest = handoffs.read(group.owner)
+        if (manifest.state === 'held') handoffs.dismiss(group.owner, manifest.generation)
+        group.state = 'released'; delete group.problem; delete group.blockedAt
+        store.set(groups(group.owner), group)
+        dismissedGroups++; dismissedMessages += group.ids.length
+      }
+      return { groups: dismissedGroups, messages: dismissedMessages }
+    })
   }
   status(after = 0) {
     if (!Number.isSafeInteger(after) || after < 0) throw new Error('Invalid intake cursor')
