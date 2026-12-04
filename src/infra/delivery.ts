@@ -41,6 +41,14 @@ function remember(seen: Seen, message: UserMessage, time: number): void {
 }
 
 const shared = new WeakMap<Context, { delivery: AgentDelivery; refs: number }>()
+const CORDIS_ROOT = Symbol.for('cordis.root')
+
+function rootContext(ctx: Context): Context {
+  const symbolRoot = (ctx as unknown as Record<symbol, Context | undefined>)[CORDIS_ROOT]
+  if (symbolRoot) return symbolRoot
+  if ('root' in ctx) return (ctx as { root?: Context }).root ?? ctx
+  return ctx
+}
 
 /**
  * Delivers messages to DSH agents at most once per request ID across active and restored Sessions.
@@ -49,7 +57,7 @@ const shared = new WeakMap<Context, { delivery: AgentDelivery; refs: number }>()
  */
 export class AgentDelivery {
   static acquire(ctx: Context): { delivery: AgentDelivery; release(): void } {
-    const root = (ctx as { root?: Context }).root ?? ctx
+    const root = rootContext(ctx)
     let entry = shared.get(root)
     if (!entry) { entry = { delivery: new AgentDelivery(root), refs: 0 }; shared.set(root, entry) }
     entry.refs++

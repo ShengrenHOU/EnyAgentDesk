@@ -273,3 +273,38 @@ it('shares one root AgentDelivery across consumers and unsubscribes listeners af
   expect(await fresh.delivery.holds(f.agent, 'after-dispose')).toBe(false)
   fresh.release()
 })
+
+it('resolves the root Context across real Cordis plugin fibers without triggering uninjected property traps', async () => {
+  const { Context: RealContext } = await import('@deepseek-ai/cordis')
+  const f = fixture([createUserMessage({ content: [], source: { kind: 'user', rpcId: 'cordis-shared' } })])
+  f.delivery.dispose()
+  const app = new RealContext() as unknown as {
+    provide(name: string, value: unknown): void
+    plugin(plugin: { name: string; inject: string[]; apply(ctx: Context): void }): Promise<{ dispose(): Promise<void> }>
+  }
+  app.provide('agents', f.ctx.agents)
+  app.provide('sessionPersistence', f.ctx.sessionPersistence)
+  let acquiredA: ReturnType<typeof AgentDelivery.acquire> | undefined
+  let acquiredB: ReturnType<typeof AgentDelivery.acquire> | undefined
+  const fiberA = await app.plugin({
+    name: 'plugin-a',
+    inject: ['agents', 'sessionPersistence'],
+    apply(ctx: Context) { acquiredA = AgentDelivery.acquire(ctx) },
+  })
+  const fiberB = await app.plugin({
+    name: 'plugin-b',
+    inject: ['agents', 'sessionPersistence'],
+    apply(ctx: Context) { acquiredB = AgentDelivery.acquire(ctx) },
+  })
+  try {
+    expect(acquiredA).toBeDefined()
+    expect(acquiredB).toBeDefined()
+    expect(acquiredA!.delivery).toBe(acquiredB!.delivery)
+    expect(await acquiredA!.delivery.holds(f.agent, 'cordis-shared')).toBe(true)
+  } finally {
+    acquiredA?.release()
+    acquiredB?.release()
+    await fiberB.dispose()
+    await fiberA.dispose()
+  }
+})

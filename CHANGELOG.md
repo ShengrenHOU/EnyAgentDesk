@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.17 (2026-12-04)
+
+- Resolve the Cordis root `Context` via `Symbol.for('cordis.root')` in `AgentDelivery.acquire` so `@deepseek-ai/cordis` 4.1.0 `Context` proxies inside plugin fibers never throw `cannot get property "root" without inject` on startup. (#430)
+
+Upgrade note: no schema, dependency, source-scope or execution-permission change from 0.9.16.
+
 ## 0.9.16 (2026-12-04)
 
 - Clamp saved `activity`, `mail`, and Feishu history watermarks against each Source's configured lookback horizon so restarting after multi-day or multi-week downtime never replays old history or stalls `mail` on its per-poll page budget. (#426)
